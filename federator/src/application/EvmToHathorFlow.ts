@@ -1,4 +1,6 @@
-import { toHathorAmount } from '../domain/amounts';
+import { toEvmAmount, toHathorAmount } from '../domain/amounts';
+import { DEFAULT_HARD_STOP, describeHardStop, hardStopLimitFor } from '../domain/hardStop';
+import type { HardStopConfig } from '../domain/hardStop';
 import { TransactionType } from '../domain/transactionTypes';
 import { validateMintProposal, validateTransferProposal } from '../domain/validation/proposals';
 import type { ValidationResult } from '../domain/validation/proposals';
@@ -28,6 +30,8 @@ export interface EvmToHathorFlowDeps {
   readonly inputLockTtlMs: number;
   /** HATHOR_AUTHORITY_POOL_TARGET: mint authorities to grow the multisig's pool to; 0 = off. */
   readonly authorityPoolTarget?: number | undefined;
+  /** Per-token ceilings above which nothing is processed. Defaults to mainnet's. */
+  readonly hardStop?: HardStopConfig | undefined;
 }
 
 export class EvmToHathorFlow {
@@ -38,6 +42,7 @@ export class EvmToHathorFlow {
   private readonly evmChainId: number;
   private readonly inputLockTtlMs: number;
   private readonly authorityPoolTarget: number;
+  private readonly hardStop: HardStopConfig;
 
   constructor(deps: EvmToHathorFlowDeps) {
     this.wallet = deps.wallet;
@@ -47,6 +52,7 @@ export class EvmToHathorFlow {
     this.evmChainId = deps.evmChainId;
     this.inputLockTtlMs = deps.inputLockTtlMs;
     this.authorityPoolTarget = deps.authorityPoolTarget ?? 0;
+    this.hardStop = deps.hardStop ?? DEFAULT_HARD_STOP;
   }
 
   /**
@@ -61,6 +67,20 @@ export class EvmToHathorFlow {
   }): Promise<boolean> {
     const mapping = await this.bridge.mappingByEvmToken(params.evmTokenAddress);
     const isEvmNative = mapping.originChainId === this.evmChainId;
+
+    // Before anything else, so a transfer above the ceiling is never proposed, signed or pushed.
+    // Compared in the token's own precision: converting the amount down could throw on dust.
+    const limit = hardStopLimitFor(mapping, this.hardStop);
+    if (limit) {
+      const decimals = await this.bridge.getEvmTokenDecimals(mapping.evmTokenContract);
+      if (params.evmAmount > toEvmAmount(limit.maxHathorAmount, decimals)) {
+        this.logger.error(
+          `HARD STOP: transfer ${params.transactionHash} moves ${params.evmAmount} of ${params.evmTokenAddress}, ` +
+            `above the ${describeHardStop(limit)} ceiling. Not processing it; it needs manual review.`,
+        );
+        return true;
+      }
+    }
 
     const identity: ProposalIdentity = {
       originalTokenAddress: params.evmTokenAddress,

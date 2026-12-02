@@ -12,6 +12,8 @@
  *  - `hathor` the Hathor network itself.
  */
 
+import type { HardStopConfig } from '../domain/hardStop';
+
 export interface EvmChainConfig {
   readonly name: string;
   readonly chainId: number;
@@ -105,4 +107,5 @@ export interface AppConfig {
   readonly hathor: HathorConfig;
   readonly federator: FederatorIdentity;
   readonly runtime: RuntimeConfig;
+  readonly hardStop: HardStopConfig;
 }

@@ -145,6 +145,7 @@ export function buildFederator(config: AppConfig): Federator {
     evmChainId: config.evm.chainId,
     inputLockTtlMs: config.hathor.inputLockTtlMs,
     authorityPoolTarget: config.hathor.authorityPoolTarget,
+    hardStop: config.hardStop,
   });
 
   const hathorToEvm = new HathorToEvmFlow({
@@ -160,6 +161,7 @@ export function buildFederator(config: AppConfig): Federator {
     minConfirmations: config.hathor.minConfirmations,
     multisigOrder: config.hathor.multisig.order,
     authorityPoolTarget: config.hathor.authorityPoolTarget,
+    hardStop: config.hardStop,
   });
 
   // ---- services -------------------------------------------------------------------------------

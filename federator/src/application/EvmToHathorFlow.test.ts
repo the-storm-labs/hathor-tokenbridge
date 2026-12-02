@@ -270,3 +270,62 @@ describe('EvmToHathorFlow: the mint authority pool', () => {
     expect(wallet.proposals[0]).toMatchObject({ kind: 'mint', extraAuthority: false });
   });
 });
+
+describe('EvmToHathorFlow: hard stop', () => {
+  const USDC_ADDRESS = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
+  const USDC = {
+    evmToken: USDC_ADDRESS,
+    hathorToken: 'hUSDC',
+    originChainId: EVM_CHAIN_ID,
+    evmTokenContract: USDC_ADDRESS,
+  };
+  const HTR = {
+    evmToken: '0xHTRUIDPSEUDO',
+    hathorToken: '00',
+    originChainId: HATHOR_CHAIN_ID,
+    evmTokenContract: '0xAHTR',
+  };
+
+  async function buildWithCappedTokens() {
+    const built = await build();
+    built.bridge.addMapping(USDC, 6).addMapping(HTR);
+    return built;
+  }
+
+  const cross = (evmTokenAddress: string, evmAmount: bigint) => ({
+    senderAddress: '0xSENDER',
+    receiverAddress: RECEIVER,
+    evmAmount,
+    evmTokenAddress,
+    transactionHash: TX_HASH,
+  });
+
+  it('does not mint more than 1,000 USDC on Hathor', async () => {
+    const { flow, wallet, bridge, federation, logger } = await buildWithCappedTokens();
+    bridge.crossEvents.push(crossEvent({ tokenAddress: USDC_ADDRESS, amount: 1_000_000_001n }));
+
+    expect(await flow.transfer(cross(USDC_ADDRESS, 1_000_000_001n))).toBe(true);
+    expect(wallet.proposals).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/HARD STOP.*1000 USDC/);
+  });
+
+  it('still mints exactly 1,000 USDC', async () => {
+    const { flow, wallet, bridge } = await buildWithCappedTokens();
+    bridge.crossEvents.push(crossEvent({ tokenAddress: USDC_ADDRESS, amount: 1_000_000_000n }));
+
+    await flow.transfer(cross(USDC_ADDRESS, 1_000_000_000n));
+    expect(wallet.proposals).toEqual([expect.objectContaining({ kind: 'mint', amount: 100_000n })]);
+  });
+
+  it('does not transfer more than 400,000 HTR back to Hathor', async () => {
+    const { flow, wallet, bridge, federation, logger } = await buildWithCappedTokens();
+    const amount = 400_000_010_000_000_000_000_000n; // 400,000.01 aHTR
+    bridge.crossEvents.push(crossEvent({ tokenAddress: HTR.evmToken, originChainId: HATHOR_CHAIN_ID, amount }));
+
+    expect(await flow.transfer(cross(HTR.evmToken, amount))).toBe(true);
+    expect(wallet.proposals).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/HARD STOP.*400000 HTR/);
+  });
+});

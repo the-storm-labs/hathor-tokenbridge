@@ -125,6 +125,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       logFile: e.LOG_FILE,
       logLevel: e.LOG_LEVEL,
     },
+    hardStop: {
+      htrMaxHathorAmount: e.HARD_STOP_HTR_MAX,
+      usdcMaxHathorAmount: e.HARD_STOP_USDC_MAX,
+      usdcContract: e.HARD_STOP_USDC_CONTRACT,
+    },
   };
 }
 
