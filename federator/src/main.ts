@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import { buildFederator } from './composition/container';
 import { ConfigError, loadConfig } from './config/load';
 import { Log4jsLogger, configureLogging, federatorLogging, shutdownLogging } from './infra/logging/Log4jsLogger';
+import { describeHardStopConfig } from './domain/hardStop';
 
 /**
  * The federator's entry point.
@@ -44,6 +45,7 @@ async function main(): Promise<void> {
     `Starting federator ${config.federator.address} at multisig order ${config.hathor.multisig.order}, ` +
       `bridging ${config.evm.name} (${config.evm.chainId}) and ${config.hathor.name}.`,
   );
+  logger.info(`Hard stop per transfer: ${describeHardStopConfig(config.hardStop)}.`);
 
   const federator = buildFederator(config);
 

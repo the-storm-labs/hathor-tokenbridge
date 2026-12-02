@@ -1,5 +1,7 @@
 import { BRIDGE_NORMALISED_DECIMALS, toEvmAmount } from '../domain/amounts';
 import { InvalidTransactionError } from '../domain/errors';
+import { DEFAULT_HARD_STOP, describeHardStop, exceededHardStop } from '../domain/hardStop';
+import type { HardStopConfig } from '../domain/hardStop';
 import { HathorTxIdEncoding, deriveEvmOriginIdentity } from '../domain/hathorOrigin';
 import { readDestination } from '../domain/bridgePayload';
 import { readBridgedToken } from '../domain/tokenData';
@@ -40,6 +42,8 @@ export interface HathorToEvmFlowDeps {
   readonly multisigOrder: number;
   /** HATHOR_AUTHORITY_POOL_TARGET: melt authorities to grow the multisig's pool to; 0 = off. */
   readonly authorityPoolTarget?: number | undefined;
+  /** Per-token ceilings above which nothing is processed. Defaults to mainnet's. */
+  readonly hardStop?: HardStopConfig | undefined;
 }
 
 export class HathorToEvmFlow {
@@ -127,6 +131,9 @@ export class HathorToEvmFlow {
     const { bridge, allowTokens, logger, evmChainId, coordinator } = this.deps;
 
     const mapping = await bridge.mappingByHathorToken(params.hathorTokenAddress);
+    if (this.hardStopped(params, mapping)) {
+      return true;
+    }
     const isEvmNative = mapping.originChainId === evmChainId;
     const evmAmount = await this.toEvmAmount(params.hathorAmount, mapping);
 
@@ -171,8 +178,29 @@ export class HathorToEvmFlow {
     hathorTxId: string;
   }): Promise<boolean> {
     const mapping = await this.deps.bridge.mappingByHathorToken(params.hathorTokenAddress);
+    if (this.hardStopped(params, mapping)) {
+      return true;
+    }
     const evmAmount = await this.toEvmAmount(params.hathorAmount, mapping);
     return this.vote(params, mapping, evmAmount, 'bytes');
+  }
+
+  /**
+   * Refuses a transfer above the per-token ceiling - no melt proposal, signature, push or vote.
+   * Checked at both entry points (`transfer` and `settleMeltedTransfer`), which are the only ways
+   * into `vote` and the melt coordination.
+   */
+  private hardStopped(params: { hathorAmount: bigint; hathorTxId: string }, mapping: TokenMapping): boolean {
+    const limit = exceededHardStop(mapping, params.hathorAmount, this.deps.hardStop ?? DEFAULT_HARD_STOP);
+    if (!limit) {
+      return false;
+    }
+    this.deps.logger.error(
+      `HARD STOP: transfer ${params.hathorTxId} moves ${params.hathorAmount} (Hathor units) of ` +
+        `${mapping.hathorToken}, above the ${describeHardStop(limit)} ceiling. Not processing it; ` +
+        `it needs manual review.`,
+    );
+    return true;
   }
 
   private async vote(

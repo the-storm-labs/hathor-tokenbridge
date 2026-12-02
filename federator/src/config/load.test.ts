@@ -293,4 +293,40 @@ describe('loadConfig', () => {
       expect(issues.join('\n')).toMatch(/needs the wallet-lib adapter/);
     });
   });
+
+  describe('HARD_STOP_*', () => {
+    it("defaults to mainnet's ceilings", () => {
+      expect(loadConfig(validEnv()).hardStop).toEqual({
+        htrMaxHathorAmount: 40_000_000n,
+        usdcMaxHathorAmount: 100_000n,
+        usdcContract: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+      });
+    });
+
+    it('reads whole and fractional amounts into Hathor units, and a testnet USDC contract', () => {
+      const config = loadConfig(
+        validEnv({
+          HARD_STOP_HTR_MAX: '10',
+          HARD_STOP_USDC_MAX: '0.5',
+          HARD_STOP_USDC_CONTRACT: '0x1111111111111111111111111111111111111112',
+        }),
+      );
+      expect(config.hardStop).toEqual({
+        htrMaxHathorAmount: 1_000n,
+        usdcMaxHathorAmount: 50n,
+        usdcContract: '0x1111111111111111111111111111111111111112',
+      });
+    });
+
+    it.each([
+      ['HARD_STOP_HTR_MAX', '0', /greater than zero/],
+      ['HARD_STOP_HTR_MAX', '', /at most two decimals/],
+      ['HARD_STOP_USDC_MAX', '1.005', /at most two decimals/],
+      ['HARD_STOP_USDC_MAX', '-1', /at most two decimals/],
+      ['HARD_STOP_USDC_MAX', '1e3', /at most two decimals/],
+      ['HARD_STOP_USDC_CONTRACT', 'usdc', /0x-prefixed 20-byte address/],
+    ])('rejects %s=%p', (name, value, message) => {
+      expect(issuesFrom(validEnv({ [name]: value })).join('\n')).toMatch(message);
+    });
+  });
 });

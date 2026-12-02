@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { ARBITRUM_USDC } from '../domain/hardStop';
+
 /**
  * The environment contract, as a schema. Every variable the application reads is declared here
  * exactly once, so a missing or malformed one fails at boot with a named error instead of
@@ -53,6 +55,26 @@ const positiveIntFromEnv = (label: string) =>
 
 const nonNegativeIntFromEnv = (label: string) =>
   intFromEnv(label).refine((v) => v >= 0, `${label} must not be negative`);
+
+/**
+ * A token amount in whole units with at most two decimals ("400000", "0.5"), returned in Hathor
+ * units (hundredths) as a bigint. Must be greater than zero: a ceiling of zero would block every
+ * transfer, and there is deliberately no way to turn the ceiling off.
+ */
+const tokenAmountFromEnv = (label: string) =>
+  z
+    .string()
+    .trim()
+    .superRefine((v, ctx) => {
+      if (!/^\d+(\.\d{1,2})?$/.test(v)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${label} must be an amount with at most two decimals` });
+      }
+    })
+    .transform((v) => {
+      const [whole = '0', fraction = ''] = v.split('.');
+      return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+    })
+    .refine((v) => v > 0n, `${label} must be greater than zero`);
 
 const boolFromEnv = (label: string) =>
   z
@@ -170,6 +192,17 @@ export const envSchema = z.object({
   // Transitional - only the headless adapter uses these. Removed with the container.
   HATHOR_HEADLESS_URL: httpUrl('HATHOR_HEADLESS_URL').optional(),
   HATHOR_HEADLESS_API_KEY: optionalText,
+
+  // ---- Hard stop ------------------------------------------------------------------------------
+  /**
+   * Per-transfer ceilings, in whole tokens. A transfer above one is never proposed, signed, pushed
+   * or voted on by this federator; it is logged as HARD STOP and left for a human. Unset: mainnet's
+   * values. HARD_STOP_USDC_CONTRACT names the EVM contract that counts as USDC, so a testnet can
+   * point the USDC ceiling at its own token. HTR is matched by its uid on every network.
+   */
+  HARD_STOP_HTR_MAX: tokenAmountFromEnv('HARD_STOP_HTR_MAX').default('400000'),
+  HARD_STOP_USDC_MAX: tokenAmountFromEnv('HARD_STOP_USDC_MAX').default('1000'),
+  HARD_STOP_USDC_CONTRACT: evmAddress('HARD_STOP_USDC_CONTRACT').default(ARBITRUM_USDC),
 
   // ---- Federator identity ---------------------------------------------------------------------
   FEDERATOR_KEY: hexPrivateKey,

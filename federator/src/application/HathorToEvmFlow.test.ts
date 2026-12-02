@@ -1,3 +1,4 @@
+import type { HardStopConfig } from '../domain/hardStop';
 import { deriveEvmOriginIdentity } from '../domain/hathorOrigin';
 import { TransactionType } from '../domain/transactionTypes';
 import type { EvmFederationPort, VoteReceipt, VoteRequest } from '../ports/EvmFederationPort';
@@ -124,7 +125,12 @@ async function deliver(flow: HathorToEvmFlow, wallet: FakeHathorWallet, tx: Hist
 }
 
 async function build(
-  options: { multisigOrder?: number; minConfirmations?: number; authorityPoolTarget?: number | undefined } = {},
+  options: {
+    multisigOrder?: number;
+    minConfirmations?: number;
+    authorityPoolTarget?: number | undefined;
+    hardStop?: HardStopConfig | undefined;
+  } = {},
 ) {
   const wallet = new FakeHathorWallet();
   await wallet.start();
@@ -165,6 +171,7 @@ async function build(
     minConfirmations: options.minConfirmations ?? 1,
     multisigOrder: options.multisigOrder ?? 1,
     authorityPoolTarget: options.authorityPoolTarget,
+    hardStop: options.hardStop,
   });
 
   return { flow, wallet, bridge, allowTokens, federation, evmFederation, logger, metrics };
@@ -484,5 +491,113 @@ describe('HathorToEvmFlow: transfer limits', () => {
 
     await deliver(flow, wallet, incomingTx());
     expect(federation.submitted).not.toEqual([]);
+  });
+});
+
+describe('HathorToEvmFlow: hard stop', () => {
+  const HTR = {
+    evmToken: '0xHTRUIDPSEUDO',
+    hathorToken: '00',
+    originChainId: HATHOR_CHAIN_ID,
+    evmTokenContract: '0xAHTR',
+  };
+  const USDC = {
+    evmToken: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+    hathorToken: 'hUSDC',
+    originChainId: EVM_CHAIN_ID,
+    evmTokenContract: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+  };
+
+  async function buildWithCappedTokens() {
+    const built = await build();
+    built.bridge.addMapping(HTR).addMapping(USDC, 6);
+    return built;
+  }
+
+  const transfer = (hathorTokenAddress: string, hathorAmount: bigint) => ({
+    hathorSenderAddress: SENDER,
+    evmReceiverAddress: DESTINATION,
+    hathorAmount,
+    hathorTokenAddress,
+    hathorTxId: TX_ID,
+  });
+
+  it('does not vote to release more than 400,000 HTR', async () => {
+    const { flow, evmFederation, logger } = await buildWithCappedTokens();
+
+    expect(await flow.transfer(transfer('00', 40_000_001n))).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+    expect(logger.at('error')).toMatch(/HARD STOP.*400000 HTR/);
+  });
+
+  it('still votes on exactly 400,000 HTR', async () => {
+    const { flow, evmFederation } = await buildWithCappedTokens();
+
+    await flow.transfer(transfer('00', 40_000_000n));
+    expect(evmFederation.votes).toHaveLength(1);
+  });
+
+  it('does not propose, sign or push a melt of more than 1,000 USDC', async () => {
+    const { flow, wallet, federation, logger } = await buildWithCappedTokens();
+
+    expect(await flow.transfer(transfer('hUSDC', 100_001n))).toBe(true);
+    expect(wallet.proposals).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/HARD STOP.*1000 USDC/);
+  });
+
+  it('does not vote to release a settled melt of more than 1,000 USDC', async () => {
+    const { flow, evmFederation, logger } = await buildWithCappedTokens();
+
+    expect(await flow.settleMeltedTransfer(transfer('hUSDC', 100_001n))).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+    expect(logger.at('error')).toMatch(/HARD STOP/);
+  });
+
+  it('still votes on a settled melt of exactly 1,000 USDC', async () => {
+    const { flow, evmFederation } = await buildWithCappedTokens();
+
+    await flow.settleMeltedTransfer(transfer('hUSDC', 100_000n));
+    expect(evmFederation.votes).toHaveLength(1);
+  });
+});
+
+describe('HathorToEvmFlow: configured hard stop', () => {
+  // A testnet setup: ceilings low enough to exercise with small amounts, and its own USDC.
+  const TESTNET_USDC = '0x1111111111111111111111111111111111111112';
+  const hardStop = { htrMaxHathorAmount: 1_000n, usdcMaxHathorAmount: 50n, usdcContract: TESTNET_USDC };
+
+  it('applies the configured ceilings, matching USDC by the configured contract', async () => {
+    const { flow: configured, bridge, wallet, federation, evmFederation, logger } = await build({ hardStop });
+    bridge
+      .addMapping({
+        evmToken: '0xHTRUIDPSEUDO',
+        hathorToken: '00',
+        originChainId: HATHOR_CHAIN_ID,
+        evmTokenContract: '0xAHTR',
+      })
+      .addMapping(
+        { evmToken: TESTNET_USDC, hathorToken: 'tUSDC', originChainId: EVM_CHAIN_ID, evmTokenContract: TESTNET_USDC },
+        6,
+      );
+    const params = (hathorTokenAddress: string, hathorAmount: bigint) => ({
+      hathorSenderAddress: SENDER,
+      evmReceiverAddress: DESTINATION,
+      hathorAmount,
+      hathorTokenAddress,
+      hathorTxId: TX_ID,
+    });
+
+    expect(await configured.transfer(params('00', 1_001n))).toBe(true);
+    expect(await configured.transfer(params('tUSDC', 51n))).toBe(true);
+    expect(await configured.settleMeltedTransfer(params('tUSDC', 51n))).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+    expect(wallet.proposals).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/HARD STOP.*10 HTR/);
+    expect(logger.at('error')).toMatch(/HARD STOP.*0\.50 USDC/);
+
+    await configured.transfer(params('00', 1_000n));
+    expect(evmFederation.votes).toHaveLength(1);
   });
 });
