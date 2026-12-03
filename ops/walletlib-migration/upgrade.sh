@@ -102,7 +102,7 @@ for _ in $(seq 1 90); do
     docker logs --tail 30 "$NAME" 2>&1 | grep -E "ERROR|failed|Invalid" | tail -5
     die "$NAME keeps restarting - run ./rollback.sh"
   fi
-  if docker logs "$NAME" 2>&1 | grep -q "Federator is running"; then
+  if docker logs "$NAME" 2>&1 | grep -F "Federator is running" >/dev/null; then
     docker logs "$NAME" 2>&1 | grep -E "Starting federator|wallet is ready|Federator is running" | tail -3
     printf '\nUPGRADE DONE. State: %s. To go back: ./rollback.sh\n' "$STATE"
     exit 0
