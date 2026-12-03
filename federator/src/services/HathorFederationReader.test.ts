@@ -184,6 +184,39 @@ describe('HathorFederationReader settled proposals', () => {
     expect(settleCalls).toEqual(['0xHASH']);
   });
 
+  it('does not vote when a melt was reported unsent (processed=false)', async () => {
+    // processed=false is the failure marker: the push did not reach Hathor and nothing was burned,
+    // so there is nothing to release yet.
+    const { reader, federation, settleCalls, logger } = await build();
+    federation.events.push(
+      at(100, {
+        kind: 'sent',
+        ...transfer({ transactionType: TransactionType.MELT }),
+        processed: false,
+        hathorTxId: '4d616e75616c20436865636b205472616e73616374696f6e0000000000000000',
+      }),
+    );
+
+    await reader.run();
+    expect(settleCalls).toEqual([]);
+    expect(logger.lines.some((l) => l.level === 'warn' && /unsent/.test(l.message))).toBe(true);
+  });
+
+  it('votes once the same melt is later reported processed', async () => {
+    // On the deployed contract sent=false leaves the proposal open; a later successful push emits
+    // its own ProposalSent with processed=true, and that is the one that carries the vote.
+    const { reader, federation, settleCalls } = await build();
+    const melt = transfer({ transactionType: TransactionType.MELT });
+    federation.events.push(
+      at(100, { kind: 'sent', ...melt, processed: false, hathorTxId: 'marker' }),
+      at(101, { kind: 'sent', ...melt, processed: false, hathorTxId: 'marker' }),
+      at(102, { kind: 'sent', ...melt, processed: true, hathorTxId: 'htrtx' }),
+    );
+
+    await reader.run();
+    expect(settleCalls).toEqual(['0xHASH']);
+  });
+
   it('does nothing further when a mint settles', async () => {
     // A mint completes on Hathor; there is no second leg.
     const { reader, federation, settleCalls, evmCalls } = await build();

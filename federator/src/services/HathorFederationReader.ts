@@ -162,6 +162,18 @@ export class HathorFederationReader implements SchedulerJob {
       return;
     }
 
+    // processed=false means the push did not reach Hathor, so the melt has not happened and there is
+    // nothing to release yet. Such an event leaves the proposal open (isProcessed stays false); the
+    // push that does succeed emits its own ProposalSent with processed=true, and that one carries the
+    // vote.
+    if (!event.processed) {
+      logger.warn(
+        `Melt ${event.transactionId} was reported unsent (processed=false, hathorTxId ${event.hathorTxId}); ` +
+          'not voting on the EVM side.',
+      );
+      return;
+    }
+
     logger.info(`Melt ${event.transactionId} settled on Hathor; voting to release on the EVM side.`);
     await hathorToEvm.settleMeltedTransfer({
       hathorSenderAddress: event.sender,

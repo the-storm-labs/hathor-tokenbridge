@@ -273,17 +273,54 @@ describe('ProposalCoordinator: pushing', () => {
     expect(wallet.pushed[0]?.signatures).toHaveLength(2);
   });
 
-  it('marks a transfer for manual check when its inputs were already spent', async () => {
-    const { coordinator, federation, strategy, wallet, metrics } = await readyToPush();
+  describe('a push whose inputs were already spent', () => {
+    const ALREADY_SPENT = 'Invalid transaction. At least one of your inputs has already been spent.';
+
+    // What wallet-lib throws: its own SendTxError carrying the full node's message as-is, not a
+    // WalletOperationError. Both shapes are covered.
+    class SendTxError extends Error {
+      constructor(message: string) {
+        super(message);
+        this.name = 'SendTxError';
+      }
+    }
+
+    it.each([
+      ['wallet-lib SendTxError', (wallet: FakeHathorWallet) => (wallet.pushError = new SendTxError(ALREADY_SPENT))],
+      ['headless WalletOperationError', (wallet: FakeHathorWallet) => (wallet.pushFailure = ALREADY_SPENT)],
+    ])('settles locally on %s: no throw, nothing written on chain', async (_name, fail) => {
+      const { coordinator, federation, strategy, wallet, metrics } = await readyToPush();
+      federation.signatures = [sig('pubA'), sig('pubB')];
+      fail(wallet);
+
+      // Not throwing is what lets the federation reader move past the event instead of stopping on it.
+      await expect(coordinator.coordinate(IDENTITY, strategy)).resolves.toBe(true);
+
+      // On the deployed contract sent=false leaves the proposal open, so writing it would only add
+      // a transaction and another ProposalSent(processed=false) on every attempt.
+      expect(federation.submitted).toEqual([]);
+      expect(federation.processed).toBe(false);
+      expect(metrics.counts.pushRejected).toBe(1);
+      expect(metrics.counts.pushSubmitted).toBeUndefined();
+    });
+
+    it('never records the manual-check marker', async () => {
+      const { coordinator, federation, strategy, wallet } = await readyToPush();
+      federation.signatures = [sig('pubA'), sig('pubB')];
+      wallet.pushError = new SendTxError(ALREADY_SPENT);
+
+      await coordinator.coordinate(IDENTITY, strategy);
+      expect(JSON.stringify(federation.submitted)).not.toContain(MANUAL_CHECK_MARKER);
+    });
+  });
+
+  it('still retries a SendTxError that is not about spent inputs', async () => {
+    const { coordinator, federation, strategy, wallet } = await readyToPush();
     federation.signatures = [sig('pubA'), sig('pubB')];
-    wallet.pushFailure = 'Invalid transaction. At least one of your inputs has already been spent.';
+    wallet.pushError = Object.assign(new Error('Transaction has invalid weight'), { name: 'SendTxError' });
 
-    await coordinator.coordinate(IDENTITY, strategy);
-
-    expect(federation.submitted).toEqual([
-      { kind: 'outcome', identity: IDENTITY, sent: false, hathorTxId: MANUAL_CHECK_MARKER },
-    ]);
-    expect(metrics.counts.pushRejected).toBe(1);
+    await expect(coordinator.coordinate(IDENTITY, strategy)).rejects.toThrow(/invalid weight/);
+    expect(federation.submitted).toEqual([]);
   });
 
   it('records nothing on chain for an unrecognised push failure, so it can be retried', async () => {
