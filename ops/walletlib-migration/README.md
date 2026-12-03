@@ -35,6 +35,12 @@ Options, only when the bridge maintainers tell you to:
 - `--federator <name>`: more than one federator runs on this machine.
 - `--set KEY=VALUE`: override one setting of the new federator (for example an `EVM_HOST`).
 - `--yes`: do not ask before switching.
+- `--rpc-offline`: the federator's EVM/state RPC is cut off on purpose, and it must be switched
+  before the RPC is turned back on (so the legacy code never runs against it again). An RPC that
+  does not answer (timeout, refused, HTTP 429/403, ...) becomes a WARN in the check; an RPC that
+  answers with the wrong chain id still stops it, and so does every other check. The new federator
+  starts without the RPC and retries it on its own; it cannot read or vote on the EVM side until
+  the RPC answers again.
 
 ## What migrate.sh does
 
