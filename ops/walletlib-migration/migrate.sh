@@ -244,7 +244,7 @@ for _ in $(seq 1 90); do
     rollback "$STATE"
     exit 1
   fi
-  if docker logs "$FED" 2>&1 | grep -q "Federator is running"; then
+  if docker logs "$FED" 2>&1 | grep -F "Federator is running" >/dev/null; then
     # The rest of the new file (monitoring) may have been stopped with the legacy stack.
     compose up -d >/dev/null 2>&1 \
       || echo "  NOTE: some other service of $WALLETLIB_COMPOSE did not start; run \"docker compose up -d\" there to see why."
