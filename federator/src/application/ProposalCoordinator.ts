@@ -39,6 +39,18 @@ export const MANUAL_CHECK_MARKER = '4d616e75616c20436865636b205472616e7361637469
 
 const ALREADY_SPENT_MESSAGE = 'Invalid transaction. At least one of your inputs has already been spent.';
 
+/**
+ * Whether a push failed because the proposal's inputs were already spent. The headless adapter
+ * reports it as a WalletOperationError carrying the full node's message; wallet-lib throws its own
+ * SendTxError with that message as-is.
+ */
+function isAlreadySpent(error: unknown): boolean {
+  if (error instanceof WalletOperationError && error.walletMessage === ALREADY_SPENT_MESSAGE) {
+    return true;
+  }
+  return error instanceof Error && error.message === ALREADY_SPENT_MESSAGE;
+}
+
 export interface ProposalCoordinatorOptions {
   readonly federatorAddress: string;
   /** This federator's 1-based position. Only order 1 creates proposals. */
@@ -258,15 +270,10 @@ export class ProposalCoordinator {
     const selected = complete.slice(0, this.options.numSignatures);
 
     let hathorTxId: string;
-    let sent: boolean;
-
     try {
       hathorTxId = await this.wallet.signAndPush(txHex, selected);
-      sent = true;
     } catch (error) {
-      const walletMessage = error instanceof WalletOperationError ? error.walletMessage : undefined;
-
-      if (walletMessage !== ALREADY_SPENT_MESSAGE) {
+      if (!isAlreadySpent(error)) {
         // Any other failure is not a settled outcome, so nothing is recorded on chain and the
         // transfer stays eligible for a later attempt. The previous code fell through to write
         // the outcome with an undefined transaction id, which produced the literal string
@@ -276,15 +283,20 @@ export class ProposalCoordinator {
         throw error;
       }
 
-      // The inputs are gone, so this proposal can never succeed. Record it as unsent with the
-      // manual-check marker so it stops being retried and a human can pick it up.
-      this.logger.error(`Push of ${transactionId} hit already-spent inputs; marking for manual check.`);
+      // The inputs are gone, so this proposal can never be pushed. Nothing is written on chain:
+      // updateTransactionState(sent=false) leaves the proposal open (isProcessed stays false), so
+      // recording it would only add a transaction and another ProposalSent on every attempt. Not throwing is what lets the reader move past this event
+      // instead of stopping on it. The proposal needs the owner's setTransactionFailed, after
+      // which order 1 proposes it again with inputs that exist.
       this.metrics.pushRejected();
-      hathorTxId = MANUAL_CHECK_MARKER;
-      sent = false;
+      this.logger.error(
+        `Push of ${transactionId} hit already-spent inputs and can never succeed; not retrying. ` +
+          'It needs setTransactionFailed from the HathorFederation owner.',
+      );
+      return;
     }
 
-    const receipt = await this.federation.submitOutcome(identity, sent, hathorTxId);
+    const receipt = await this.federation.submitOutcome(identity, true, hathorTxId);
     if (!receipt.status) {
       this.metrics.pushRejected();
       this.logger.error(`Recording the outcome of ${transactionId} failed.`, receipt);

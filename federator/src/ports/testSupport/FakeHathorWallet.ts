@@ -84,6 +84,8 @@ export class FakeHathorWallet implements HathorWalletPort {
   public signatures = new Map<string, string>();
   /** Set to make signAndPush fail with a specific wallet message. */
   public pushFailure?: string;
+  /** Set to make signAndPush throw this exact error, e.g. wallet-lib's own SendTxError. */
+  public pushError?: Error;
   public readonly lockedInputs: Array<{ txHex: string; ttlMs: number }> = [];
   public pushed: Array<{ txHex: string; signatures: readonly string[] }> = [];
   /** Authorities held, keyed by `token:kind`. Unset means one - what a freshly bridged token has. */
@@ -208,6 +210,9 @@ export class FakeHathorWallet implements HathorWalletPort {
 
   async signAndPush(txHex: string, signatures: readonly string[]): Promise<string> {
     this.assertReady();
+    if (this.pushError !== undefined) {
+      throw this.pushError;
+    }
     if (this.pushFailure !== undefined) {
       throw new WalletOperationError(`Push failed: ${this.pushFailure}`, this.pushFailure);
     }
