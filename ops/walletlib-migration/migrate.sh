@@ -16,21 +16,26 @@
 #
 # Options: --federator <container name, if more than one is here>  --yes
 #          --set KEY=VALUE  (repeatable; only when the bridge maintainers tell you to)
+#          --rpc-offline    the EVM/state RPC is deliberately cut off right now: an RPC that does
+#                           not answer is a WARN instead of a FAIL, so the federator can be switched
+#                           before its RPC is turned back on. An RPC that answers with the wrong
+#                           chain still fails, and so does every other check.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 STATE_ROOT="$HERE/state"
 HELPER_IMAGE=alpine:3.12
-MODE=migrate YES=0 FEDERATOR="" SETS=()
+MODE=migrate YES=0 FEDERATOR="" SETS=() RPC_OFFLINE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) MODE=check ;;
     --rollback) MODE=rollback ;;
     --yes) YES=1 ;;
+    --rpc-offline) RPC_OFFLINE=1 ;;
     --federator) FEDERATOR=${2:?--federator needs a value}; shift ;;
     --set) SETS+=(--set "${2:?--set needs KEY=VALUE}"); shift ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)"; exit 1 ;;
   esac
   shift
@@ -138,6 +143,9 @@ step 2/6 "Reading its configuration (secrets are not shown)"
 kit env --federator "$FED" --wallet "$WALLET" --out "$ENV_FILE" "${SETS[@]}" || { rm -rf "$STATE"; exit 2; }
 
 step 3/6 "Downloading the new version and checking the configuration with it"
+if [ "$RPC_OFFLINE" = 1 ]; then
+  echo "  --rpc-offline: an RPC that does not answer is only a WARN; a wrong chain still fails."
+fi
 if ! docker pull -q "$IMAGE" >/dev/null 2>&1; then
   docker image inspect "$IMAGE" >/dev/null 2>&1 || stop "could not download $IMAGE." "Check the machine's internet access and run again."
   echo "  (could not download it; using the copy already on this machine)"
@@ -152,6 +160,7 @@ if [ -z "$NET" ] || ! docker network inspect "$NET" >/dev/null 2>&1; then
 fi
 if ! docker run --rm --env-file "$ENV_FILE" --network "$NET" \
     -e EXPECTED_MULTISIG="$EXPECTED_MULTISIG" -e EXPECTED_XPUBS="$EXPECTED_XPUBS" \
+    -e ALLOW_RPC_OFFLINE="$RPC_OFFLINE" \
     -v "$HERE/preflight.js:/app/federator/built/federator/preflight.js:ro" \
     --entrypoint node "$IMAGE" preflight.js | sed 's/^/  /'; then
   rm -rf "$STATE"
@@ -242,6 +251,10 @@ for _ in $(seq 1 90); do
     printf '\nDONE. %s now runs %s.\n' "$FED" "$IMAGE"
     printf '  - "docker compose up -d" / "docker compose down" in %s now run the new federator.\n' "$COMPOSE_DIR"
     printf '  - To go back:  sudo ./migrate.sh --rollback\n'
+    if [ "$RPC_OFFLINE" = 1 ]; then
+      printf '  - --rpc-offline: it cannot read or vote on the EVM side until its RPC answers. Once the\n'
+      printf '    RPC is back, check its log for "Found N Cross event(s)" and no repeated reader failures.\n'
+    fi
     printf '  - The headless wallet and RabbitMQ keep running, only for --rollback; compose calls them\n'
     printf '    "orphan containers". Do not use --remove-orphans until the maintainers say so.\n'
     exit 0

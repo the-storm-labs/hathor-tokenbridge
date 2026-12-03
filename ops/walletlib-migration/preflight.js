@@ -5,7 +5,9 @@
 //     -v "$PWD/preflight.js:/app/federator/built/federator/preflight.js:ro" \
 //     --entrypoint node <image> preflight.js
 //
-// Prints one PASS/FAIL line per check and exits non-zero on any failure. No secret is printed: the
+// Prints one PASS/FAIL line per check and exits non-zero on any failure. With ALLOW_RPC_OFFLINE=1
+// (migrate.sh --rpc-offline) an EVM or state RPC that does not answer is a WARN instead: the operator
+// has cut it off on purpose. An RPC that answers with the wrong chain id is still a FAIL. No secret is printed: the
 // seed and the key are only used to derive public values (an xpub, an address) that are compared.
 const { loadConfig } = require('./src/config/load');
 const lib = require('@hathor/wallet-lib');
@@ -20,6 +22,15 @@ function check(name, ok, detail = '') {
   if (!ok) failures += 1;
 }
 
+const allowRpcOffline = process.env.ALLOW_RPC_OFFLINE === '1';
+
+function warn(name, detail = '') {
+  const clean = String(detail).replace(/[\r\n]+/g, ' ');
+  console.log(`WARN  ${name}${clean ? ' - ' + clean : ''}`);
+}
+
+// Throws when the RPC does not answer (network error, timeout, HTTP error such as 429, no result),
+// so "not answering" is told apart from "answering with the wrong chain".
 async function rpcChainId(url) {
   const response = await fetch(url, {
     method: 'POST',
@@ -27,7 +38,14 @@ async function rpcChainId(url) {
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
     signal: AbortSignal.timeout(15000),
   });
-  return Number.parseInt((await response.json()).result, 16);
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const body = await response.json();
+  if (typeof body?.result !== 'string') {
+    throw new Error(`no result${body?.error?.message ? ': ' + body.error.message : ''}`);
+  }
+  return Number.parseInt(body.result, 16);
 }
 
 async function main() {
@@ -82,6 +100,8 @@ async function main() {
     const answer = answers[index];
     if (answer.status === 'fulfilled') {
       check(`${name} is chain ${expected}`, answer.value === expected, `answered ${answer.value}`);
+    } else if (allowRpcOffline) {
+      warn(`${name} is chain ${expected}`, `not answering (${answer.reason?.message}); allowed by --rpc-offline`);
     } else {
       check(`${name} is chain ${expected}`, false, answer.reason?.message);
     }
