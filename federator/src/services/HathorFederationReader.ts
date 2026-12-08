@@ -1,5 +1,6 @@
 import type { EvmToHathorFlow } from '../application/EvmToHathorFlow';
 import type { HathorToEvmFlow } from '../application/HathorToEvmFlow';
+import { TransferNotReadyError } from '../domain/errors';
 import type { FederationEvent } from '../domain/federationEvents';
 import { TransactionType } from '../domain/transactionTypes';
 import type { CursorStorePort } from '../ports/CursorStorePort';
@@ -23,6 +24,19 @@ export const HATHOR_FEDERATION_READER = 'hathor-federation';
 
 const BLOCKS_PER_PAGE = 450;
 
+/**
+ * The most pages one run reads. Each run reads its range twice before it records any progress, so
+ * a range without a bound - a federator coming back after days away - would be read in full every
+ * run, and a single failed request near its end would throw the whole run's work away. Bounded,
+ * a long gap is closed one window per run instead. In normal operation a run covers a few hundred
+ * blocks and never reaches the bound. Kept small because a window costs two requests per page in a
+ * burst, and a rate-limited node refuses a large burst every time.
+ */
+const DEFAULT_MAX_PAGES_PER_RUN = 10;
+
+/** How long an event that cannot be acted on yet is kept open before it is given up on. */
+const DEFAULT_NOT_READY_BUDGET_MS = 30 * 60 * 1000;
+
 export interface HathorFederationReaderDeps {
   readonly chain: EvmChainPort;
   readonly federation: HathorFederationPort;
@@ -36,14 +50,29 @@ export interface HathorFederationReaderDeps {
   /** How far behind the head to stay before treating a block as settled. */
   readonly confirmationBlocks: number;
   readonly inputLockTtlMs: number;
+  /**
+   * How long an event whose transfer is not ready - a transaction this wallet has not seen, or one
+   * not confirmed deeply enough - holds the cursor back. Past it the event is given up on, loudly.
+   */
+  readonly notReadyBudgetMs?: number;
+  /** The most pages of blocks one run reads; the rest is left to the runs after it. */
+  readonly maxPagesPerRun?: number;
+  /** Milliseconds now; injectable for tests. */
+  readonly now?: () => number;
 }
 
 export class HathorFederationReader implements SchedulerJob {
   public readonly name = 'Hathor federation reader';
   private readonly deps: HathorFederationReaderDeps;
+  /** When each event that is not ready yet was first found so, by event. */
+  private readonly notReadySince = new Map<string, number>();
 
   constructor(deps: HathorFederationReaderDeps) {
     this.deps = deps;
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
   }
 
   async run(): Promise<void> {
@@ -55,19 +84,27 @@ export class HathorFederationReader implements SchedulerJob {
     }
 
     const currentBlock = await chain.getBlockNumber();
-    const toBlock = currentBlock - confirmationBlocks;
-    if (toBlock <= 0) {
+    const settledHead = currentBlock - confirmationBlocks;
+    if (settledHead <= 0) {
       logger.debug(`State chain is only at block ${currentBlock}; nothing is settled yet.`);
       return;
     }
 
     const cursor = await cursors.getBlockCursor(HATHOR_FEDERATION_READER, fromBlock);
-    if (cursor >= toBlock) {
-      logger.debug(`Nothing new on the state chain: cursor ${cursor}, settled head ${toBlock}.`);
+    if (cursor >= settledHead) {
+      logger.debug(`Nothing new on the state chain: cursor ${cursor}, settled head ${settledHead}.`);
       return;
     }
 
     const start = cursor + 1;
+    const window = (this.deps.maxPagesPerRun ?? DEFAULT_MAX_PAGES_PER_RUN) * BLOCKS_PER_PAGE;
+    const toBlock = Math.min(settledHead, start + window - 1);
+    if (toBlock < settledHead) {
+      logger.info(
+        `Catching up on the state chain: reading blocks ${start}..${toBlock}; ` +
+          `${settledHead - toBlock} more are left for the next runs.`,
+      );
+    }
 
     // Two passes over the same range, in this order on purpose. Lock events tell this federator
     // which UTXOs another one has already claimed; marking them first means anything proposed in
@@ -90,6 +127,12 @@ export class HathorFederationReader implements SchedulerJob {
   ): Promise<void> {
     const { federation, cursors, logger } = this.deps;
 
+    // Once an event has had to be left for later, the cursor stays behind it: the next run starts
+    // from there again, and so would a restart. Everything after it is still handled now - each
+    // event is acted on from the contract's current state, so handling one twice changes nothing,
+    // while waiting on one must not hold up every transfer behind it.
+    let cursorHeld = false;
+
     for (let pageStart = fromBlock; pageStart <= toBlock; pageStart += BLOCKS_PER_PAGE) {
       const pageEnd = Math.min(pageStart + BLOCKS_PER_PAGE - 1, toBlock);
 
@@ -99,13 +142,56 @@ export class HathorFederationReader implements SchedulerJob {
       }
 
       for (const event of events) {
-        await this.handle(event);
+        try {
+          await this.handle(event);
+        } catch (error) {
+          if (!(error instanceof TransferNotReadyError)) {
+            throw error;
+          }
+          if (this.leaveForLater(event, error)) {
+            cursorHeld = true;
+          }
+        }
       }
 
-      if (advanceCursor) {
+      if (advanceCursor && !cursorHeld) {
         await cursors.setBlockCursor(HATHOR_FEDERATION_READER, pageEnd);
       }
     }
+  }
+
+  /**
+   * Decides what to do with an event whose transfer is not ready.
+   *
+   * @returns true while the event is worth coming back to, false once it has been waited on for
+   *          the whole budget and is given up on.
+   */
+  private leaveForLater(event: FederationEvent, reason: TransferNotReadyError): boolean {
+    const { logger } = this.deps;
+    const budget = this.deps.notReadyBudgetMs ?? DEFAULT_NOT_READY_BUDGET_MS;
+    const now = this.now();
+
+    // Forget events that fell out of every range long ago, so the map only ever holds recent ones.
+    for (const [key, since] of this.notReadySince) {
+      if (now - since > budget * 4) {
+        this.notReadySince.delete(key);
+      }
+    }
+
+    const key = JSON.stringify(event, (_name, value) => (typeof value === 'bigint' ? value.toString() : value));
+    const since = this.notReadySince.get(key) ?? now;
+    this.notReadySince.set(key, since);
+
+    if (now - since > budget) {
+      logger.error(
+        `Giving up on a federation event after ${Math.round((now - since) / 1000)}s: ${reason.message} ` +
+          'It needs manual review.',
+      );
+      return false;
+    }
+
+    logger.info(`Leaving a federation event for a later run: ${reason.message}`);
+    return true;
   }
 
   private async handle(event: FederationEvent): Promise<void> {
@@ -174,14 +260,17 @@ export class HathorFederationReader implements SchedulerJob {
       return;
     }
 
-    logger.info(`Melt ${event.transactionId} settled on Hathor; voting to release on the EVM side.`);
-    await hathorToEvm.settleMeltedTransfer({
-      hathorSenderAddress: event.sender,
-      evmReceiverAddress: event.receiver,
-      hathorAmount: event.value,
-      hathorTokenAddress: event.originalTokenAddress,
-      hathorTxId: event.transactionHash,
-    });
+    logger.info(`Melt ${event.transactionId} was reported settled on Hathor; checking it before voting.`);
+    await hathorToEvm.settleMeltedTransfer(
+      {
+        hathorSenderAddress: event.sender,
+        evmReceiverAddress: event.receiver,
+        hathorAmount: event.value,
+        hathorTokenAddress: event.originalTokenAddress,
+        hathorTxId: event.transactionHash,
+      },
+      event.hathorTxId,
+    );
   }
 
   /**
@@ -192,7 +281,7 @@ export class HathorFederationReader implements SchedulerJob {
     const { evmToHathor, hathorToEvm } = this.deps;
 
     if (event.transactionType === TransactionType.MELT) {
-      await hathorToEvm.transfer({
+      await hathorToEvm.advanceMelt({
         hathorSenderAddress: event.sender,
         evmReceiverAddress: event.receiver,
         hathorAmount: event.value,

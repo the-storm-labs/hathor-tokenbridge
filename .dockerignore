@@ -1,6 +1,20 @@
-./docs
-./ui
-./federator/test
-./federator/integrationTest
-./federator/node_modules
-./federator/db
+.git
+.github
+docs
+ui
+local
+ops
+.rabbitmq
+
+# Never part of an image, whatever folder the build is run from.
+**/.env
+**/.env.*
+**/*.env
+
+**/node_modules
+federator/built
+federator/coverage
+federator/test
+federator/integrationTest
+federator/db
+federator/log

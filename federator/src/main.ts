@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import { buildFederator } from './composition/container';
 import { ConfigError, loadConfig } from './config/load';
 import { Log4jsLogger, configureLogging, federatorLogging, shutdownLogging } from './infra/logging/Log4jsLogger';
+import { redactText } from './infra/logging/redact';
 import { describeHardStopConfig } from './domain/hardStop';
 
 /**
@@ -94,7 +95,8 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error) => {
-  process.stderr.write(`Federator failed to start: ${String(error)}\n`);
+  // Written straight to stderr, so it gets the same treatment a log line would.
+  process.stderr.write(redactText(`Federator failed to start: ${String(error)}\n`));
   // Explicit for the same reason as above: wallet-lib's import-time timer keeps the event loop
   // alive, so setting an exit code alone leaves a failed boot hanging instead of reporting it.
   process.exit(1);

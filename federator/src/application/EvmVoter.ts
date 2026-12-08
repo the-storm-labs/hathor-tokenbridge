@@ -69,6 +69,16 @@ export class EvmVoter {
 
     if (!receipt.status) {
       this.metrics.voteFailed();
+
+      if (receipt.notMined === true) {
+        // The chain never ruled on this vote - the node was unreachable, or would not take the
+        // transaction. Recording it as reverted would retire a vote that was never cast, so it is
+        // raised instead and whoever asked comes back to it.
+        throw new Error(
+          `The vote on ${transactionId} was not mined (${receipt.error ?? 'no reason given'}); it will be retried.`,
+        );
+      }
+
       this.logger.error(`Vote on ${transactionId} failed; recording it so it is not retried.`, receipt);
       await this.revertedTransfers.record(transactionId, {
         originalTokenAddress: request.originalTokenAddress,

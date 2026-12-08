@@ -3,10 +3,13 @@ import type { EventLog } from 'web3';
 
 import bridgeAbi from '../../../../../bridge/abi/Bridge.json';
 import tokenAbi from '../../../../../bridge/abi/MainToken.json';
+import { UnknownTokenError } from '../../../domain/errors';
 import type { BridgePort, CrossEvent, TokenMapping } from '../../../ports/BridgePort';
 import type { LoggerPort } from '../../../ports/LoggerPort';
 import { type ContractLike, contractAt, method, pastEventsOf } from './contractAccess';
 import { fieldString } from './eventValues';
+
+const ZERO_ADDRESS = /^0x0{40}$/i;
 
 /**
  * The Bridge contract: its token registry, and the `Cross` events it emits when funds are locked.
@@ -38,7 +41,7 @@ export class BridgeAdapter implements BridgePort {
 
     const hathorToken = (await method(this.contract, 'EvmToHathorTokenMap', evmToken).call()) as string;
     if (!hathorToken) {
-      throw new Error(`The bridge has no Hathor token registered for ${evmToken}.`);
+      throw new UnknownTokenError(`The bridge has no Hathor token registered for ${evmToken}.`);
     }
     return this.resolveFromHathorToken(hathorToken, evmToken);
   }
@@ -62,8 +65,9 @@ export class BridgeAdapter implements BridgePort {
       originChainId: bigint | number | string;
     };
 
-    if (!original?.tokenAddress) {
-      throw new Error(`The bridge has no EVM token registered for Hathor token ${hathorToken}.`);
+    // An unset entry of the contract's mapping reads back as the zero address, not as nothing.
+    if (!original?.tokenAddress || ZERO_ADDRESS.test(original.tokenAddress)) {
+      throw new UnknownTokenError(`The bridge has no EVM token registered for Hathor token ${hathorToken}.`);
     }
 
     const sideToken = (await method(
@@ -78,7 +82,7 @@ export class BridgeAdapter implements BridgePort {
       evmToken: original.tokenAddress,
       originChainId: Number(original.originChainId),
       // A side token exists only for a token native to another chain; an EVM-native token has none.
-      evmTokenContract: sideToken && !/^0x0{40}$/i.test(sideToken) ? sideToken : original.tokenAddress,
+      evmTokenContract: sideToken && !ZERO_ADDRESS.test(sideToken) ? sideToken : original.tokenAddress,
     };
 
     this.mappingsByHathor.set(hathorToken, mapping);
@@ -127,27 +131,29 @@ export class BridgeAdapter implements BridgePort {
       .filter((event): event is CrossEvent => event !== undefined);
   }
 
-  async findCrossEvent(transactionHash: string): Promise<CrossEvent | undefined> {
-    // The event is looked up by the block its transaction landed in; scanning a range for one
+  async findCrossEvents(transactionHash: string): Promise<CrossEvent[]> {
+    // The events are looked up by the block their transaction landed in; scanning a range for one
     // hash would be a different, far more expensive query.
     const tx = await this.web3.eth.getTransaction(transactionHash).catch(() => undefined);
     if (tx?.blockNumber === undefined || tx.blockNumber === null) {
-      return undefined;
+      return [];
     }
 
     const block = Number(tx.blockNumber);
     const logs = await pastEventsOf(this.contract)('Cross', { fromBlock: block, toBlock: block });
 
+    const wanted = transactionHash.toLowerCase();
+    const events: CrossEvent[] = [];
     for (const log of logs) {
-      if (typeof log === 'string' || log.transactionHash !== transactionHash) {
+      if (typeof log === 'string' || String(log.transactionHash).toLowerCase() !== wanted) {
         continue;
       }
       const event = this.toCrossEvent(log);
       if (event) {
-        return event;
+        events.push(event);
       }
     }
-    return undefined;
+    return events;
   }
 
   private toCrossEvent(log: EventLog): CrossEvent | undefined {

@@ -20,6 +20,7 @@ const authorityInput = (token: string, value: bigint): TxInput => ({
   script: '',
   token,
   decoded: { type: 'MultiSig', address: 'HFakeMultisigAddress0', timelock: null },
+  mine: true,
 });
 
 /**
@@ -46,6 +47,7 @@ const addressInput = (token: string, value: bigint, address: string): TxInput =>
   script: '',
   token,
   decoded: { type: 'MultiSig', address, timelock: null },
+  mine: true,
 });
 
 const addressOutput = (token: string, value: bigint, address: string): TxOutput => ({

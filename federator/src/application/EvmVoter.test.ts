@@ -140,6 +140,28 @@ describe('EvmVoter', () => {
     });
   });
 
+  it('raises a vote that was never mined instead of recording it as reverted', async () => {
+    // The node was unreachable, or would not take the transaction: the chain never ruled on the
+    // vote. Recording that as a revert would retire the vote for good.
+    const { voter, federation, revertedTransfers, metrics } = build();
+    federation.receipt = { status: false, error: 'connect ETIMEDOUT', notMined: true };
+
+    await expect(voter.vote(REQUEST)).rejects.toThrow(/was not mined \(connect ETIMEDOUT\); it will be retried/);
+    expect(revertedTransfers.entries.size).toBe(0);
+    expect(metrics.counts.voteFailed).toBe(1);
+
+    // The next round finds nothing recorded against it, and votes.
+    federation.receipt = { status: true };
+    expect(await voter.vote(REQUEST)).toBe(true);
+  });
+
+  it('raises an unmined vote even when no reason came with it', async () => {
+    const { voter, federation } = build();
+    federation.receipt = { status: false, notMined: true };
+
+    await expect(voter.vote(REQUEST)).rejects.toThrow(/no reason given/);
+  });
+
   it('stores the amount as a string, since a reverted record is serialised', async () => {
     // JSON.stringify throws on a bigint, so a record carrying one could never be persisted.
     const { voter, federation, revertedTransfers } = build();

@@ -1,3 +1,4 @@
+import { UnknownTokenError } from '../../domain/errors';
 import type {
   AllowTokensPort,
   BridgePort,
@@ -23,7 +24,7 @@ export class FakeBridge implements BridgePort {
   async mappingByEvmToken(evmToken: string): Promise<TokenMapping> {
     const found = this.mappings.find((mapping) => mapping.evmToken === evmToken);
     if (!found) {
-      throw new Error(`FakeBridge: no mapping for EVM token ${evmToken}`);
+      throw new UnknownTokenError(`FakeBridge: no mapping for EVM token ${evmToken}`);
     }
     return found;
   }
@@ -31,7 +32,7 @@ export class FakeBridge implements BridgePort {
   async mappingByHathorToken(hathorToken: string): Promise<TokenMapping> {
     const found = this.mappings.find((mapping) => mapping.hathorToken === hathorToken);
     if (!found) {
-      throw new Error(`FakeBridge: no mapping for Hathor token ${hathorToken}`);
+      throw new UnknownTokenError(`FakeBridge: no mapping for Hathor token ${hathorToken}`);
     }
     return found;
   }
@@ -54,8 +55,8 @@ export class FakeBridge implements BridgePort {
     );
   }
 
-  async findCrossEvent(transactionHash: string): Promise<CrossEvent | undefined> {
-    return this.crossEvents.find((event) => event.transactionHash === transactionHash);
+  async findCrossEvents(transactionHash: string): Promise<CrossEvent[]> {
+    return this.crossEvents.filter((event) => event.transactionHash === transactionHash);
   }
 }
 
@@ -74,7 +75,14 @@ export class FakeAllowTokens implements AllowTokensPort {
     return this.limitsByToken.get(evmToken) ?? this.limits;
   }
 
+  /** Unscaled depths; defaults to `confirmations`, as for a federator at order 1. */
+  public baseConfirmations?: Confirmations;
+
   async getConfirmations(): Promise<Confirmations> {
     return this.confirmations;
+  }
+
+  async getBaseConfirmations(): Promise<Confirmations> {
+    return this.baseConfirmations ?? this.confirmations;
   }
 }

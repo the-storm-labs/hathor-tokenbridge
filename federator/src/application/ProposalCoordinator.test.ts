@@ -1,3 +1,4 @@
+import { TransferNotReadyError } from '../domain/errors';
 import { TransactionType } from '../domain/transactionTypes';
 import type { ProposalIdentity } from '../ports/HathorFederationPort';
 import { WalletOperationError } from '../ports/HathorWalletPort';
@@ -140,24 +141,48 @@ describe('ProposalCoordinator: validation gates every step', () => {
     expect(logger.at('error')).toMatch(/Not a mint operation/);
   });
 
-  it('refuses to sign an invalid proposal', async () => {
-    const { coordinator, federation, strategy, metrics } = await build();
+  it('refuses to sign an invalid proposal, without raising it', async () => {
+    // A proposal that is wrong stays wrong. Raising it would stop whoever is reading the chain on
+    // this transfer for good; logging it lets them move on to the ones behind it.
+    const { coordinator, federation, strategy, metrics, logger } = await build();
     federation.proposedTxHex = TX_HEX;
     (strategy.validate as jest.Mock).mockResolvedValue({ valid: false, reason: 'wrong amount' });
 
-    await expect(coordinator.coordinate(IDENTITY, strategy)).rejects.toThrow(/Refusing to sign/);
+    expect(await coordinator.coordinate(IDENTITY, strategy)).toBe(true);
+    expect(federation.submitted).toEqual([]);
     expect(metrics.counts.signatureRejected).toBe(1);
+    expect(logger.at('error')).toMatch(/Refusing to sign tx-id-1: wrong amount/);
   });
 
   it('refuses to push an invalid proposal even with quorum reached', async () => {
-    const { coordinator, federation, strategy, wallet } = await build();
+    const { coordinator, federation, strategy, wallet, metrics, logger } = await build();
     federation.proposedTxHex = TX_HEX;
     federation.signedBy.add(FEDERATOR);
     federation.signatures = [sig('pubA'), sig('pubB')];
     (strategy.validate as jest.Mock).mockResolvedValue({ valid: false, reason: 'tampered' });
 
-    await expect(coordinator.coordinate(IDENTITY, strategy)).rejects.toThrow(/Refusing to push/);
+    expect(await coordinator.coordinate(IDENTITY, strategy)).toBe(true);
     expect(wallet.pushed).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(metrics.counts.pushRejected).toBe(1);
+    expect(logger.at('error')).toMatch(/Refusing to push tx-id-1: tampered/);
+  });
+
+  it('raises a refusal that is expected to lift, so the transfer is come back to', async () => {
+    const { coordinator, federation, strategy, wallet, metrics } = await build();
+    federation.proposedTxHex = TX_HEX;
+    (strategy.validate as jest.Mock).mockResolvedValue({ valid: false, reason: 'too shallow', retryable: true });
+
+    await expect(coordinator.coordinate(IDENTITY, strategy)).rejects.toThrow(TransferNotReadyError);
+    await expect(coordinator.coordinate(IDENTITY, strategy)).rejects.toThrow(/Not signing tx-id-1 yet: too shallow/);
+
+    federation.signedBy.add(FEDERATOR);
+    federation.signatures = [sig('pubA'), sig('pubB')];
+    await expect(coordinator.coordinate(IDENTITY, strategy)).rejects.toThrow(/Not pushing tx-id-1 yet: too shallow/);
+
+    expect(wallet.pushed).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(metrics.counts).toMatchObject({ signatureRejected: 2, pushRejected: 1 });
   });
 
   it('re-validates a proposal it did not build itself', async () => {

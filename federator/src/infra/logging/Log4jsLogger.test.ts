@@ -76,4 +76,19 @@ describe('Log4jsLogger', () => {
     expect(captured[0]?.message).toContain('failed');
     expect(captured[0]?.message).toContain('boom');
   });
+
+  it('never lets a node URL with its access key reach an appender', () => {
+    // A network failure raises an error quoting the full URL it was talking to.
+    captured.length = 0;
+    const logger = new Log4jsLogger('test');
+    const failure = new Error('request to https://example.quiknode.pro/0123456789abcdef/ failed, reason: EAI_AGAIN');
+
+    logger.error('Failed to send a transaction to https://example.quiknode.pro/0123456789abcdef/.', failure);
+    logger.warn('Gas estimation failed; falling back to the floor.', { cause: failure });
+
+    const everything = captured.map((line) => line.message).join('\n');
+    expect(everything).not.toContain('0123456789abcdef');
+    expect(everything).toContain('https://example.quiknode.pro/[redacted]');
+    expect(everything).toContain('EAI_AGAIN');
+  });
 });

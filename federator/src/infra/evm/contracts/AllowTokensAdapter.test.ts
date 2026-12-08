@@ -84,4 +84,18 @@ describe('AllowTokensAdapter confirmations', () => {
 
     expect(await adapter.getConfirmations()).toMatchObject({ smallAmountConfirmations: 4 });
   });
+
+  it('also gives the depths as the contract states them, whatever this federator order', async () => {
+    const { adapter, contract } = build(3);
+    contract
+      .on('smallAmountConfirmations', '4')
+      .on('mediumAmountConfirmations', '8')
+      .on('largeAmountConfirmations', '12');
+
+    expect(await adapter.getBaseConfirmations()).toEqual({
+      smallAmountConfirmations: 4,
+      mediumAmountConfirmations: 8,
+      largeAmountConfirmations: 12,
+    });
+  });
 });

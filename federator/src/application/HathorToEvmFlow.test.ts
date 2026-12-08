@@ -1,3 +1,4 @@
+import { TransferNotReadyError } from '../domain/errors';
 import type { HardStopConfig } from '../domain/hardStop';
 import { deriveEvmOriginIdentity } from '../domain/hathorOrigin';
 import { TransactionType } from '../domain/transactionTypes';
@@ -10,6 +11,7 @@ import { FakeHathorWallet } from '../ports/testSupport/FakeHathorWallet';
 import { InstantClock, RecordingLogger, RecordingMetrics } from '../ports/testSupport/fakes';
 import { EvmVoter } from './EvmVoter';
 import { HathorToEvmFlow } from './HathorToEvmFlow';
+import type { HathorTransfer } from './HathorToEvmFlow';
 import { ProposalCoordinator } from './ProposalCoordinator';
 
 const EVM_CHAIN_ID = 42161;
@@ -18,6 +20,7 @@ const MULTISIG = 'HFakeMultisigAddress0';
 const SENDER = 'HSENDER';
 const DESTINATION = '0xE23d59ef0c1F63B53234b00a1e1EaBEf822397D2';
 const TX_ID = 'a'.repeat(64);
+const MELT_ID = 'b'.repeat(64);
 
 const EVM_NATIVE = {
   evmToken: '0xEVMTOKEN',
@@ -124,6 +127,45 @@ async function deliver(flow: HathorToEvmFlow, wallet: FakeHathorWallet, tx: Hist
   return flow.handleIncoming(tx);
 }
 
+/** A deposit of `amount` of `token` into the multisig, addressed to DESTINATION. */
+function deposit(token: string, amount: bigint, overrides: Partial<HistoryEntry> = {}): HistoryEntry {
+  const base = incomingTx();
+  return {
+    ...base,
+    inputs: [{ ...at(base.inputs, 0), token, value: amount }],
+    outputs: [{ ...at(base.outputs, 0), token, value: amount }, at(base.outputs, 1)],
+    ...overrides,
+  };
+}
+
+/** What a federation event would say about a deposit, when it says the truth. */
+function announced(tx: HistoryEntry, overrides: Partial<HathorTransfer> = {}): HathorTransfer {
+  const funds = at(tx.outputs, 0);
+  return {
+    hathorSenderAddress: SENDER,
+    evmReceiverAddress: DESTINATION,
+    hathorAmount: funds.value,
+    hathorTokenAddress: funds.token,
+    hathorTxId: tx.txId,
+    ...overrides,
+  };
+}
+
+/** The multisig's melt of `amount` of `token`, as it sits in the wallet's history once pushed. */
+function meltOf(token: string, amount: bigint, overrides: Partial<HistoryEntry> = {}): HistoryEntry {
+  const own = { type: 'MultiSig', address: MULTISIG, timelock: null };
+  const authority = { value: 0b10n, tokenData: 0b1000_0001, script: '', token, decoded: own };
+  return {
+    txId: MELT_ID,
+    timestamp: 1_700_000_100,
+    version: 1,
+    isVoided: false,
+    inputs: [authority, { value: amount, tokenData: 1, script: '', token, decoded: own }],
+    outputs: [{ ...authority, spentBy: null }],
+    ...overrides,
+  };
+}
+
 async function build(
   options: {
     multisigOrder?: number;
@@ -201,7 +243,7 @@ describe('HathorToEvmFlow: deciding whether to act', () => {
 
     expect(await deliver(flow, wallet, incomingTx({ isVoided: true }))).toBe(true);
     expect(federation.submitted).toEqual([]);
-    expect(logger.at('warn')).toMatch(/voided/);
+    expect(logger.at('info')).toMatch(/voided/);
   });
 
   it('ignores a transaction that pays an address which is not ours', async () => {
@@ -318,32 +360,24 @@ describe('HathorToEvmFlow: a token native to the EVM chain', () => {
     // USDC is the production case. The bridge stores limits in 18 decimals and divides a voted
     // amount by 10^(18-decimals) on release, so voting in the token's own decimals would release
     // a millionth of the transfer - and would never clear the minimum in the first place.
-    const { flow, bridge, evmFederation } = await build();
+    const { flow, wallet, bridge, evmFederation } = await build();
     bridge.decimals.set(EVM_NATIVE.evmToken, 6);
+    const origin = incomingTx(); // 1.50 on Hathor
+    wallet.history = [origin, meltOf(EVM_NATIVE.hathorToken, 150n)];
+    wallet.confirmations.set(TX_ID, 10);
 
-    await flow.settleMeltedTransfer({
-      hathorSenderAddress: SENDER,
-      evmReceiverAddress: DESTINATION,
-      hathorAmount: 150n, // 1.50 on Hathor
-      hathorTokenAddress: EVM_NATIVE.hathorToken,
-      hathorTxId: TX_ID,
-    });
+    await flow.settleMeltedTransfer(announced(origin), MELT_ID);
 
     expect(evmFederation.votes[0]?.amount).toBe(1_500_000_000_000_000_000n);
   });
 
   it('votes on the EVM side once the melt has settled', async () => {
-    const { flow, evmFederation } = await build();
+    const { flow, wallet, evmFederation } = await build();
+    const origin = incomingTx();
+    wallet.history = [origin, meltOf(EVM_NATIVE.hathorToken, 150n)];
+    wallet.confirmations.set(TX_ID, 10);
 
-    expect(
-      await flow.settleMeltedTransfer({
-        hathorSenderAddress: SENDER,
-        evmReceiverAddress: DESTINATION,
-        hathorAmount: 150n,
-        hathorTokenAddress: EVM_NATIVE.hathorToken,
-        hathorTxId: TX_ID,
-      }),
-    ).toBe(true);
+    expect(await flow.settleMeltedTransfer(announced(origin), MELT_ID)).toBe(true);
 
     const expected = deriveEvmOriginIdentity(SENDER, TX_ID, 'bytes');
     expect(evmFederation.votes).toEqual([
@@ -411,59 +445,409 @@ describe('HathorToEvmFlow: a token native to Hathor', () => {
 });
 
 describe('HathorToEvmFlow: the melt validator guards its origin', () => {
-  /** Puts the flow in the state where it is about to validate a melt somebody else proposed. */
-  async function aboutToSign(originTx: HistoryEntry | undefined) {
-    const context = await build();
-    const { wallet, federation } = context;
+  // The validator reads the origin again from the wallet each time it runs - before proposing,
+  // before signing, before pushing - whatever the flow was handed when it was entered.
+
+  it('refuses to propose when the wallet does not hold the origin transaction', async () => {
+    const { flow, wallet, federation, logger } = await build();
     wallet.confirmations.set(TX_ID, 10);
-    wallet.history = originTx ? [originTx] : [];
+    wallet.history = [];
+
+    expect(await flow.handleIncoming(incomingTx())).toBe(false);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/Refusing to propose .*unknown or voided/);
+  });
+
+  it('waits rather than signs while the wallet does not hold the origin transaction', async () => {
+    const { flow, wallet, federation } = await build({ multisigOrder: 2 });
+    wallet.confirmations.set(TX_ID, 10);
+    wallet.history = [];
     federation.proposedTxHex = 'someone-elses-melt';
-    wallet.decoded.set('someone-elses-melt', { inputs: [], outputs: [] });
-    wallet.signatures.set('someone-elses-melt', 'pubA|0:a');
-    return context;
-  }
 
-  it('refuses when the origin transaction is unknown', async () => {
-    const { flow, federation } = await aboutToSign(undefined);
-
-    await expect(
-      flow.transfer({
-        hathorSenderAddress: SENDER,
-        evmReceiverAddress: DESTINATION,
-        hathorAmount: 150n,
-        hathorTokenAddress: EVM_NATIVE.hathorToken,
-        hathorTxId: TX_ID,
-      }),
-    ).rejects.toThrow(/unknown or voided/);
+    await expect(flow.handleIncoming(incomingTx())).rejects.toThrow(TransferNotReadyError);
     expect(federation.submitted).toEqual([]);
   });
 
-  it('refuses when the origin transaction has the wrong version', async () => {
-    const { flow } = await aboutToSign(incomingTx({ version: 3 }));
+  it('refuses when the origin, read again, does not say what the proposal says', async () => {
+    // What the flow was handed and what the wallet holds disagree. The wallet's copy decides.
+    const { flow, wallet, federation, logger } = await build();
+    wallet.confirmations.set(TX_ID, 10);
+    wallet.history = [deposit(EVM_NATIVE.hathorToken, 100n)];
 
-    await expect(
-      flow.transfer({
-        hathorSenderAddress: SENDER,
-        evmReceiverAddress: DESTINATION,
-        hathorAmount: 150n,
-        hathorTokenAddress: EVM_NATIVE.hathorToken,
-        hathorTxId: TX_ID,
-      }),
-    ).rejects.toThrow(/version 3/);
+    expect(await flow.handleIncoming(deposit(EVM_NATIVE.hathorToken, 150n))).toBe(false);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/is not what origin transaction a+ states/);
   });
 
-  it('refuses when the origin transaction moves no custom token', async () => {
-    const { flow } = await aboutToSign(incomingTx({ outputs: [] }));
+  it('refuses when the origin has since stopped being a deposit', async () => {
+    const { flow, wallet, federation, logger } = await build();
+    wallet.confirmations.set(TX_ID, 10);
+    wallet.history = [incomingTx({ version: 3 })];
 
-    await expect(
-      flow.transfer({
-        hathorSenderAddress: SENDER,
-        evmReceiverAddress: DESTINATION,
-        hathorAmount: 150n,
-        hathorTokenAddress: EVM_NATIVE.hathorToken,
-        hathorTxId: TX_ID,
-      }),
-    ).rejects.toThrow(/moves no custom token/);
+    expect(await flow.handleIncoming(incomingTx())).toBe(false);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/Refusing to propose .*version 3/);
+  });
+
+  it('refuses a melt proposal that does not decode', async () => {
+    const { flow, wallet, federation, logger } = await build({ multisigOrder: 2 });
+    wallet.confirmations.set(TX_ID, 10);
+    federation.proposedTxHex = 'garbage';
+    wallet.decodeTxHex = async () => {
+      throw new Error('Invalid transaction hex');
+    };
+
+    expect(await deliver(flow, wallet, incomingTx())).toBe(true);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('error')).toMatch(/Refusing to sign .*could not be decoded/);
+  });
+});
+
+/**
+ * Everything on the coordination contract is one member's word. These are events that member
+ * could write on its own - no other federator has to agree for them to be emitted - and what this
+ * federator does on reading them. Nothing here may lead to a vote or a signature unless the
+ * Hathor transaction the event points at backs it, field for field.
+ */
+describe('HathorToEvmFlow: events another federator wrote', () => {
+  const HTR = {
+    evmToken: '0xHTRUIDPSEUDO',
+    hathorToken: '00',
+    originChainId: HATHOR_CHAIN_ID,
+    evmTokenContract: '0xAHTR',
+  };
+
+  async function withDeposit(origin: HistoryEntry | undefined, melt?: HistoryEntry) {
+    const context = await build({ multisigOrder: 2 });
+    context.bridge.addMapping(HTR);
+    context.wallet.history = [origin, melt].filter((tx): tx is HistoryEntry => tx !== undefined);
+    if (origin) {
+      context.wallet.confirmations.set(origin.txId, 10);
+    }
+    const nothingDone = () => {
+      expect(context.evmFederation.votes).toEqual([]);
+      expect(context.federation.submitted).toEqual([]);
+      expect(context.wallet.proposals).toEqual([]);
+    };
+    return { ...context, nothingDone };
+  }
+
+  describe('a melt reported as settled', () => {
+    it('is not voted on when the deposit it names does not exist', async () => {
+      const { flow, nothingDone } = await withDeposit(undefined);
+      const claim = announced(incomingTx());
+
+      await expect(flow.settleMeltedTransfer(claim, MELT_ID)).rejects.toThrow(TransferNotReadyError);
+      nothingDone();
+    });
+
+    it.each([
+      ['another receiver', { evmReceiverAddress: '0x1111111111111111111111111111111111111111' }],
+      ['a larger amount', { hathorAmount: 15_000n }],
+      ['another sender', { hathorSenderAddress: 'HANOTHERSENDER' }],
+      ['another token', { hathorTokenAddress: '00' }],
+    ])('is not voted on when it names a real deposit with %s', async (_what, lie) => {
+      const origin = incomingTx();
+      const { flow, logger, nothingDone } = await withDeposit(origin, meltOf(EVM_NATIVE.hathorToken, 150n));
+
+      expect(await flow.settleMeltedTransfer(announced(origin, lie), MELT_ID)).toBe(true);
+      nothingDone();
+      expect(logger.at('error')).toMatch(/does not match that transaction/);
+    });
+
+    it('is not voted on when the deposit is voided', async () => {
+      // The wallet answers "unknown or voided" for both, and a voided one stays that way.
+      const origin = incomingTx({ isVoided: true });
+      const { flow, nothingDone } = await withDeposit(origin, meltOf(EVM_NATIVE.hathorToken, 150n));
+
+      await expect(flow.settleMeltedTransfer(announced(origin), MELT_ID)).rejects.toThrow(TransferNotReadyError);
+      nothingDone();
+    });
+
+    it('is not voted on while the deposit has no confirmation, whatever the configured minimum', async () => {
+      const origin = incomingTx();
+      const context = await build({ minConfirmations: 0 });
+      context.wallet.history = [origin, meltOf(EVM_NATIVE.hathorToken, 150n)];
+      context.wallet.confirmations.set(TX_ID, 0);
+
+      await expect(context.flow.settleMeltedTransfer(announced(origin), MELT_ID)).rejects.toThrow(
+        /has 0 of 1 confirmations/,
+      );
+      expect(context.evmFederation.votes).toEqual([]);
+    });
+
+    it('is not voted on for a token native to Hathor, which is never melted', async () => {
+      const origin = deposit('00', 40_000n);
+      const { flow, logger, nothingDone } = await withDeposit(origin, meltOf('00', 40_000n));
+
+      expect(await flow.settleMeltedTransfer(announced(origin), MELT_ID)).toBe(true);
+      nothingDone();
+      expect(logger.at('warn')).toMatch(/is native to Hathor and is never melted/);
+    });
+
+    it('is not voted on when the melt it names is not in the wallet', async () => {
+      const origin = incomingTx();
+      const { flow, nothingDone } = await withDeposit(origin);
+
+      await expect(flow.settleMeltedTransfer(announced(origin), MELT_ID)).rejects.toThrow(
+        /Melt transaction b+ is unknown to this wallet or voided/,
+      );
+      nothingDone();
+    });
+
+    it.each([
+      ['melts a different amount', meltOf(EVM_NATIVE.hathorToken, 10n)],
+      ['melts another token', meltOf('htrOTHER', 150n)],
+      [
+        'only moves the token, with no melt authority',
+        meltOf(EVM_NATIVE.hathorToken, 150n, {
+          inputs: [
+            {
+              value: 150n,
+              tokenData: 1,
+              script: '',
+              token: EVM_NATIVE.hathorToken,
+              decoded: { type: 'MultiSig', address: MULTISIG },
+            },
+          ],
+          outputs: [],
+        }),
+      ],
+    ])('is not voted on when the transaction it names %s', async (_what, melt) => {
+      const origin = incomingTx();
+      const { flow, logger, nothingDone } = await withDeposit(origin, melt);
+
+      expect(await flow.settleMeltedTransfer(announced(origin), MELT_ID)).toBe(true);
+      nothingDone();
+      expect(logger.at('error')).toMatch(/Ignoring a melt reported for a+/);
+    });
+
+    it('is not voted on when the transaction it points at is one of the federation own', async () => {
+      // Funded by the multisig, paying change back to it, and carrying a destination: it has the
+      // shape of a deposit and is not one.
+      const own = incomingTx({
+        inputs: [{ ...at(incomingTx().inputs, 0), decoded: { type: 'MultiSig', address: MULTISIG, timelock: null } }],
+      });
+      const { flow, logger, nothingDone } = await withDeposit(own, meltOf(EVM_NATIVE.hathorToken, 150n));
+
+      expect(await flow.settleMeltedTransfer(announced(own, { hathorSenderAddress: MULTISIG }), MELT_ID)).toBe(true);
+      nothingDone();
+      expect(logger.at('error')).toMatch(/funded by the multisig itself/);
+    });
+
+    it('is not voted on for a token the bridge does not list', async () => {
+      const origin = deposit('htrUNLISTED', 150n);
+      const { flow, logger, nothingDone } = await withDeposit(origin, meltOf('htrUNLISTED', 150n));
+
+      expect(await flow.settleMeltedTransfer(announced(origin), MELT_ID)).toBe(true);
+      nothingDone();
+      expect(logger.at('info')).toMatch(/a token the bridge does not list/);
+    });
+  });
+
+  describe('a melt proposed or signed', () => {
+    it('is joined when it restates the deposit', async () => {
+      const origin = incomingTx();
+      const { flow, wallet, federation } = await withDeposit(origin);
+      const txHex = await wallet.createMeltProposal({
+        token: EVM_NATIVE.hathorToken,
+        amount: 150n,
+        markInputsAsUsed: false,
+        inputLockTtlMs: 0,
+        fixedAddress: MULTISIG,
+      });
+      federation.proposedTxHex = txHex;
+      wallet.signatures.set(txHex, 'pubME|0:sig|1:sig');
+
+      expect(await flow.advanceMelt(announced(origin))).toBe(true);
+      expect(federation.submitted).toEqual([expect.objectContaining({ kind: 'signature' })]);
+    });
+
+    it('never leads to a vote for a token native to Hathor', async () => {
+      // Such a transfer has no proposal at all: its release is voted from the wallet's history,
+      // once, under its own id. An event is not a second way in.
+      const origin = deposit('00', 40_000n);
+      const { flow, logger, nothingDone } = await withDeposit(origin);
+
+      expect(await flow.advanceMelt(announced(origin))).toBe(true);
+      nothingDone();
+      expect(logger.at('warn')).toMatch(/is native to Hathor, and such a transfer is settled from the wallet history/);
+    });
+
+    it('never leads to a vote for a Hathor-native deposit that does not exist', async () => {
+      const { flow, nothingDone } = await withDeposit(undefined);
+
+      await expect(flow.advanceMelt(announced(deposit('00', 40_000n)))).rejects.toThrow(TransferNotReadyError);
+      nothingDone();
+    });
+
+    it.each([
+      ['another receiver', { evmReceiverAddress: '0x1111111111111111111111111111111111111111' }],
+      ['the receiver in another case', { evmReceiverAddress: DESTINATION.toLowerCase() }],
+      ['a larger amount', { hathorAmount: 15_000n }],
+      ['another sender', { hathorSenderAddress: 'HANOTHERSENDER' }],
+    ])('is not signed when it names a real deposit with %s', async (_what, lie) => {
+      const origin = incomingTx();
+      const { flow, wallet, federation, logger, nothingDone } = await withDeposit(origin);
+      federation.proposedTxHex = 'their-melt';
+      wallet.signatures.set('their-melt', 'pubME|0:sig');
+
+      expect(await flow.advanceMelt(announced(origin, lie))).toBe(true);
+      nothingDone();
+      expect(logger.at('error')).toMatch(/does not match that transaction/);
+    });
+
+    it('is not signed when the proposal sends funds anywhere but the multisig', async () => {
+      const origin = incomingTx();
+      const { flow, wallet, federation, logger } = await withDeposit(origin);
+      const own = { type: 'MultiSig', address: MULTISIG, timelock: null };
+      const token = EVM_NATIVE.hathorToken;
+      // Melts the right amount, recreates the authority - and takes HTR out on the side.
+      wallet.decoded.set('their-melt', {
+        inputs: [
+          { value: 0b10n, tokenData: 0b1000_0001, script: '', token, decoded: own, mine: true },
+          { value: 150n, tokenData: 1, script: '', token, decoded: own, mine: true },
+          { value: 5_000_000n, tokenData: 0, script: '', token: '00', decoded: own, mine: true },
+        ],
+        outputs: [
+          { value: 0b10n, tokenData: 0b1000_0001, script: '', token, decoded: own, mine: true },
+          {
+            value: 5_000_000n,
+            tokenData: 0,
+            script: '',
+            token: '00',
+            decoded: { type: 'P2PKH', address: 'HSOMEONEELSE', timelock: null },
+            mine: false,
+          },
+        ],
+      });
+      federation.proposedTxHex = 'their-melt';
+      wallet.signatures.set('their-melt', 'pubME|0:sig|1:sig|2:sig');
+
+      expect(await flow.advanceMelt(announced(origin))).toBe(true);
+      expect(federation.submitted).toEqual([]);
+      expect(logger.at('error')).toMatch(/Refusing to sign .*to HSOMEONEELSE, which is neither the multisig nor/);
+    });
+  });
+});
+
+describe('HathorToEvmFlow: what counts as a deposit', () => {
+  const HTR = {
+    evmToken: '0xHTRUIDPSEUDO',
+    hathorToken: '00',
+    originChainId: HATHOR_CHAIN_ID,
+    evmTokenContract: '0xAHTR',
+  };
+
+  async function buildWithHtr() {
+    const built = await build();
+    built.bridge.addMapping(HTR);
+    built.wallet.confirmations.set(TX_ID, 10);
+    return built;
+  }
+
+  it('does not count a transaction the multisig itself funded', async () => {
+    // What a transfer the federation pushed looks like from the wallet: HTR out of the multisig,
+    // change back into it. Carrying a destination does not make it a deposit.
+    const { flow, wallet, evmFederation, logger } = await buildWithHtr();
+    const own = deposit('00', 39_000_000n, {
+      inputs: [
+        {
+          value: 39_000_100n,
+          tokenData: 0,
+          script: '',
+          token: '00',
+          decoded: { type: 'MultiSig', address: MULTISIG, timelock: null },
+        },
+      ],
+    });
+
+    expect(await deliver(flow, wallet, own)).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+    expect(logger.at('info')).toMatch(/funded by the multisig itself; it is not a deposit/);
+  });
+
+  it('does not count funds the multisig cannot move yet', async () => {
+    const { flow, wallet, evmFederation } = await buildWithHtr();
+    const locked = deposit('00', 40_000n);
+    const outputs = [
+      { ...at(locked.outputs, 0), decoded: { type: 'MultiSig', address: MULTISIG, timelock: 4_102_444_800 } },
+      at(locked.outputs, 1),
+    ];
+
+    expect(await deliver(flow, wallet, { ...locked, outputs })).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+  });
+
+  it('counts only the part of a deposit that is not timelocked', async () => {
+    const { flow, wallet, evmFederation } = await buildWithHtr();
+    const mixed = deposit('00', 40_000n);
+    const funds = at(mixed.outputs, 0);
+    const outputs = [
+      { ...funds, value: 10_000n },
+      { ...funds, value: 30_000n, decoded: { type: 'MultiSig', address: MULTISIG, timelock: 4_102_444_800 } },
+      at(mixed.outputs, 1),
+    ];
+
+    await deliver(flow, wallet, { ...mixed, outputs });
+    expect(evmFederation.votes).toEqual([expect.objectContaining({ amount: 10_000n * 10n ** 16n })]);
+  });
+
+  it('waits for a block to confirm a deposit even when configured to wait for none', async () => {
+    const built = await build({ minConfirmations: 0 });
+    built.bridge.addMapping(HTR);
+    built.wallet.confirmations.set(TX_ID, 0);
+
+    expect(await deliver(built.flow, built.wallet, deposit('00', 40_000n))).toBe(false);
+    expect(built.evmFederation.votes).toEqual([]);
+
+    built.wallet.confirmations.set(TX_ID, 1);
+    expect(await deliver(built.flow, built.wallet, deposit('00', 40_000n))).toBe(true);
+    expect(built.evmFederation.votes).toHaveLength(1);
+  });
+
+  it('sets aside a transaction naming more than one destination', async () => {
+    const { flow, wallet, evmFederation, logger } = await buildWithHtr();
+    const two = deposit('00', 40_000n);
+    const second = {
+      ...at(two.outputs, 1),
+      script: destinationScript('0x1111111111111111111111111111111111111111'),
+    };
+
+    expect(await deliver(flow, wallet, { ...two, outputs: [...two.outputs, second] })).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+    expect(logger.at('info')).toMatch(/not a bridge request: Transaction carries 2 different bridge destinations/);
+  });
+
+  it('sets aside a deposit of a token the bridge does not list', async () => {
+    const { flow, wallet, evmFederation, federation, logger } = await buildWithHtr();
+
+    expect(await deliver(flow, wallet, deposit('htrUNLISTED', 150n))).toBe(true);
+    expect(evmFederation.votes).toEqual([]);
+    expect(federation.submitted).toEqual([]);
+    expect(logger.at('info')).toMatch(/a token the bridge does not list/);
+  });
+
+  it('lets a failure that is not about the token through', async () => {
+    const { flow, wallet, bridge } = await buildWithHtr();
+    bridge.mappingByHathorToken = async () => {
+      throw new Error('rpc unavailable');
+    };
+
+    await expect(deliver(flow, wallet, deposit('00', 40_000n))).rejects.toThrow(/rpc unavailable/);
+  });
+
+  it('lets a failure to read the transaction that is not about its shape through', async () => {
+    const { flow, wallet } = await buildWithHtr();
+    const broken = deposit('00', 40_000n);
+    Object.defineProperty(broken, 'outputs', {
+      get() {
+        throw new Error('storage unavailable');
+      },
+    });
+
+    await expect(flow.handleIncoming(broken)).rejects.toThrow(/storage unavailable/);
+    expect(wallet.proposals).toEqual([]);
   });
 });
 
@@ -511,53 +895,50 @@ describe('HathorToEvmFlow: hard stop', () => {
   async function buildWithCappedTokens() {
     const built = await build();
     built.bridge.addMapping(HTR).addMapping(USDC, 6);
+    built.wallet.confirmations.set(TX_ID, 10);
     return built;
   }
 
-  const transfer = (hathorTokenAddress: string, hathorAmount: bigint) => ({
-    hathorSenderAddress: SENDER,
-    evmReceiverAddress: DESTINATION,
-    hathorAmount,
-    hathorTokenAddress,
-    hathorTxId: TX_ID,
-  });
-
   it('does not vote to release more than 400,000 HTR', async () => {
-    const { flow, evmFederation, logger } = await buildWithCappedTokens();
+    const { flow, wallet, evmFederation, logger } = await buildWithCappedTokens();
 
-    expect(await flow.transfer(transfer('00', 40_000_001n))).toBe(true);
+    expect(await deliver(flow, wallet, deposit('00', 40_000_001n))).toBe(true);
     expect(evmFederation.votes).toEqual([]);
     expect(logger.at('error')).toMatch(/HARD STOP.*400000 HTR/);
   });
 
   it('still votes on exactly 400,000 HTR', async () => {
-    const { flow, evmFederation } = await buildWithCappedTokens();
+    const { flow, wallet, evmFederation } = await buildWithCappedTokens();
 
-    await flow.transfer(transfer('00', 40_000_000n));
+    await deliver(flow, wallet, deposit('00', 40_000_000n));
     expect(evmFederation.votes).toHaveLength(1);
   });
 
   it('does not propose, sign or push a melt of more than 1,000 USDC', async () => {
     const { flow, wallet, federation, logger } = await buildWithCappedTokens();
 
-    expect(await flow.transfer(transfer('hUSDC', 100_001n))).toBe(true);
+    expect(await deliver(flow, wallet, deposit('hUSDC', 100_001n))).toBe(true);
     expect(wallet.proposals).toEqual([]);
     expect(federation.submitted).toEqual([]);
     expect(logger.at('error')).toMatch(/HARD STOP.*1000 USDC/);
   });
 
   it('does not vote to release a settled melt of more than 1,000 USDC', async () => {
-    const { flow, evmFederation, logger } = await buildWithCappedTokens();
+    const { flow, wallet, evmFederation, logger } = await buildWithCappedTokens();
+    const origin = deposit('hUSDC', 100_001n);
+    wallet.history = [origin, meltOf('hUSDC', 100_001n)];
 
-    expect(await flow.settleMeltedTransfer(transfer('hUSDC', 100_001n))).toBe(true);
+    expect(await flow.settleMeltedTransfer(announced(origin), MELT_ID)).toBe(true);
     expect(evmFederation.votes).toEqual([]);
     expect(logger.at('error')).toMatch(/HARD STOP/);
   });
 
   it('still votes on a settled melt of exactly 1,000 USDC', async () => {
-    const { flow, evmFederation } = await buildWithCappedTokens();
+    const { flow, wallet, evmFederation } = await buildWithCappedTokens();
+    const origin = deposit('hUSDC', 100_000n);
+    wallet.history = [origin, meltOf('hUSDC', 100_000n)];
 
-    await flow.settleMeltedTransfer(transfer('hUSDC', 100_000n));
+    await flow.settleMeltedTransfer(announced(origin), MELT_ID);
     expect(evmFederation.votes).toHaveLength(1);
   });
 });
@@ -580,24 +961,20 @@ describe('HathorToEvmFlow: configured hard stop', () => {
         { evmToken: TESTNET_USDC, hathorToken: 'tUSDC', originChainId: EVM_CHAIN_ID, evmTokenContract: TESTNET_USDC },
         6,
       );
-    const params = (hathorTokenAddress: string, hathorAmount: bigint) => ({
-      hathorSenderAddress: SENDER,
-      evmReceiverAddress: DESTINATION,
-      hathorAmount,
-      hathorTokenAddress,
-      hathorTxId: TX_ID,
-    });
+    wallet.confirmations.set(TX_ID, 10);
 
-    expect(await configured.transfer(params('00', 1_001n))).toBe(true);
-    expect(await configured.transfer(params('tUSDC', 51n))).toBe(true);
-    expect(await configured.settleMeltedTransfer(params('tUSDC', 51n))).toBe(true);
+    expect(await deliver(configured, wallet, deposit('00', 1_001n))).toBe(true);
+    expect(await deliver(configured, wallet, deposit('tUSDC', 51n))).toBe(true);
+    const origin = deposit('tUSDC', 51n);
+    wallet.history = [origin, meltOf('tUSDC', 51n)];
+    expect(await configured.settleMeltedTransfer(announced(origin), MELT_ID)).toBe(true);
     expect(evmFederation.votes).toEqual([]);
     expect(wallet.proposals).toEqual([]);
     expect(federation.submitted).toEqual([]);
     expect(logger.at('error')).toMatch(/HARD STOP.*10 HTR/);
     expect(logger.at('error')).toMatch(/HARD STOP.*0\.50 USDC/);
 
-    await configured.transfer(params('00', 1_000n));
+    await deliver(configured, wallet, deposit('00', 1_000n));
     expect(evmFederation.votes).toHaveLength(1);
   });
 });

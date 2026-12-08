@@ -3,6 +3,7 @@ import { EvmVoter } from '../application/EvmVoter';
 import { HathorToEvmFlow } from '../application/HathorToEvmFlow';
 import { ProposalCoordinator } from '../application/ProposalCoordinator';
 import type { AppConfig } from '../config/types';
+import { isValidHathorAddress } from '../domain/hathorAddress';
 import { AxiosHttpClient } from '../infra/hathor/AxiosHttpClient';
 import { HeadlessWalletAdapter } from '../infra/hathor/HeadlessWalletAdapter';
 import { WalletLibAdapter } from '../infra/hathor/WalletLibAdapter';
@@ -140,9 +141,13 @@ export function buildFederator(config: AppConfig): Federator {
   const evmToHathor = new EvmToHathorFlow({
     wallet,
     bridge,
+    allowTokens,
+    chain: evmChain,
     coordinator,
     logger: new Log4jsLogger('EVM_TO_HATHOR'),
     evmChainId: config.evm.chainId,
+    hathorChainId: config.hathor.chainId,
+    isValidReceiver: (address) => isValidHathorAddress(address, config.hathor.network),
     inputLockTtlMs: config.hathor.inputLockTtlMs,
     authorityPoolTarget: config.hathor.authorityPoolTarget,
     hardStop: config.hardStop,

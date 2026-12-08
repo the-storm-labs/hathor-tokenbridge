@@ -87,10 +87,11 @@ export function sumByAddressAndToken(outputs: readonly TxOutput[]): Map<string, 
 /**
  * Reads the single custom token a transaction moves into the bridge's multisig.
  *
- * Only unspent, non-timelocked MultiSig outputs count: those are the funds the bridge actually
- * controls. A transaction carrying more than one token, or paying more than one destination, is
- * rejected outright rather than partially honoured - the bridge has no way to represent that on
- * the other side.
+ * Only MultiSig outputs without a timelock count: those are the funds the bridge can actually
+ * move. `requireUnspent` additionally leaves out outputs that have been spent since; a timelocked
+ * output is left out either way, because it is not at the bridge's disposal. A transaction carrying
+ * more than one token, or paying more than one destination, is rejected outright rather than
+ * partially honoured - the bridge has no way to represent that on the other side.
  *
  * @returns the token, or undefined when the transaction moves no custom token into the multisig.
  * @throws InvalidTransactionError when more than one token or destination is present.
@@ -107,7 +108,7 @@ export function readBridgedToken(
       Boolean(output.token) &&
       output.decoded.type === 'MultiSig' &&
       (!requireUnspent || output.spentBy === null || output.spentBy === undefined) &&
-      (!requireUnspent || output.decoded.timelock === null || output.decoded.timelock === undefined),
+      (output.decoded.timelock === null || output.decoded.timelock === undefined),
   );
 
   if (candidates.length === 0) {
