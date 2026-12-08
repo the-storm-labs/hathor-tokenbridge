@@ -57,7 +57,7 @@ async function main(): Promise<void> {
   process.stdout.write(`Advancing ${transactionId} (${TransactionType[event.transactionType]})...\n`);
 
   if (event.transactionType === TransactionType.MELT) {
-    await federator.hathorToEvm.transfer({
+    await federator.hathorToEvm.advanceMelt({
       hathorSenderAddress: event.sender,
       evmReceiverAddress: event.receiver,
       hathorAmount: event.value,

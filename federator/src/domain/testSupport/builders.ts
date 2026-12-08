@@ -11,6 +11,7 @@ export const AUTHORITY_TOKEN_DATA = 0b1000_0001;
 export const MINT_AUTHORITY_VALUE = 0b0000_0001n;
 export const MELT_AUTHORITY_VALUE = 0b0000_0010n;
 
+/** An output at the multisig's own address, unless overridden. */
 export function output(overrides: Partial<TxOutput> = {}): TxOutput {
   return {
     value: 100n,
@@ -19,10 +20,12 @@ export function output(overrides: Partial<TxOutput> = {}): TxOutput {
     token: 'TOKEN',
     decoded: { type: 'MultiSig', address: 'MULTISIG', timelock: null },
     spentBy: null,
+    mine: true,
     ...overrides,
   };
 }
 
+/** An input spending one of the multisig's own outputs, unless overridden. */
 export function input(overrides: Partial<TxInput> = {}): TxInput {
   return {
     value: 100n,
@@ -30,6 +33,7 @@ export function input(overrides: Partial<TxInput> = {}): TxInput {
     script: '',
     token: 'TOKEN',
     decoded: { type: 'MultiSig', address: 'MULTISIG', timelock: null },
+    mine: true,
     ...overrides,
   };
 }

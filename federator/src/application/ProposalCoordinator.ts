@@ -1,3 +1,4 @@
+import { TransferNotReadyError } from '../domain/errors';
 import { selectCompleteSignatures } from '../domain/signatures';
 import type { ValidationResult } from '../domain/validation/proposals';
 import type { ClockPort } from '../ports/ClockPort';
@@ -26,6 +27,10 @@ export interface ProposalStrategy {
   /**
    * Whether a proposal faithfully represents the transfer it claims to. Called before proposing,
    * before signing and before pushing - a federator must never take somebody else's word for it.
+   *
+   * A refusal marked `retryable` is one expected to lift by itself; the coordinator raises it as
+   * TransferNotReadyError so the caller comes back to the transfer. Any other refusal is final:
+   * it is logged and counted, and the transfer is left alone.
    */
   validate(txHex: string, identity: ProposalIdentity, transactionId: string): Promise<ValidationResult>;
 }
@@ -200,7 +205,13 @@ export class ProposalCoordinator {
     const validation = await strategy.validate(txHex, identity, transactionId);
     if (!validation.valid) {
       this.metrics.signatureRejected();
-      throw new Error(`Refusing to sign ${transactionId}: ${validation.reason}`);
+      if (validation.retryable === true) {
+        throw new TransferNotReadyError(`Not signing ${transactionId} yet: ${validation.reason}`);
+      }
+      // Not thrown: a proposal that is wrong stays wrong, and whoever is reading the chain must be
+      // able to move on to the transfers behind it.
+      this.logger.error(`Refusing to sign ${transactionId}: ${validation.reason}`);
+      return;
     }
 
     const { inputs } = await this.wallet.decodeTxHex(txHex);
@@ -248,7 +259,11 @@ export class ProposalCoordinator {
     const validation = await strategy.validate(txHex, identity, transactionId);
     if (!validation.valid) {
       this.metrics.pushRejected();
-      throw new Error(`Refusing to push ${transactionId}: ${validation.reason}`);
+      if (validation.retryable === true) {
+        throw new TransferNotReadyError(`Not pushing ${transactionId} yet: ${validation.reason}`);
+      }
+      this.logger.error(`Refusing to push ${transactionId}: ${validation.reason}`);
+      return;
     }
 
     // Not every stored signature necessarily covers every input: a signer whose wallet had not yet

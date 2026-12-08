@@ -44,12 +44,15 @@ export interface BridgePort {
   getCrossEvents(fromBlock: number, toBlock: number, destinationChainId: number): Promise<CrossEvent[]>;
 
   /**
-   * The `Cross` event a transaction emitted, or undefined when it emitted none.
+   * Every `Cross` event a transaction emitted, in log order; empty when it emitted none or is not
+   * mined.
    *
-   * Phrased as "the event for this transaction" rather than "look up the block, then scan it":
-   * a proposal validator wants the event, and how the adapter finds it is the adapter's business.
+   * Phrased as "the events of this transaction" rather than "look up the block, then scan it":
+   * a proposal validator wants the events, and how the adapter finds them is the adapter's
+   * business. All of them, because one transaction may lock funds more than once and a proposal
+   * has to be matched against the lock it actually settles.
    */
-  findCrossEvent(transactionHash: string): Promise<CrossEvent | undefined>;
+  findCrossEvents(transactionHash: string): Promise<CrossEvent[]>;
 }
 
 export interface TransferLimits {
@@ -68,5 +71,11 @@ export interface Confirmations {
 /** The AllowTokens contract: per-token limits and the confirmation depths they require. */
 export interface AllowTokensPort {
   getLimits(evmToken: string): Promise<TransferLimits>;
+  /** The depths this federator waits for before acting first - scaled by its place in the order. */
   getConfirmations(): Promise<Confirmations>;
+  /**
+   * The depths as the contract states them, unscaled: the least any federator may accept before
+   * putting its signature on somebody else's proposal.
+   */
+  getBaseConfirmations(): Promise<Confirmations>;
 }

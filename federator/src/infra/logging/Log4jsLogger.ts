@@ -1,6 +1,7 @@
 import log4js from 'log4js';
 
 import type { LoggerPort } from '../../ports/LoggerPort';
+import { redactArgument, redactText } from './redact';
 
 /**
  * LoggerPort over log4js, which is what the federator already ships and what the promtail/Alloy
@@ -52,20 +53,22 @@ export class Log4jsLogger implements LoggerPort {
     this.logger = log4js.getLogger(category);
   }
 
+  // Everything goes through redaction on its way out: this is the one place every log line passes,
+  // whatever logged it and whatever it was handed.
   trace(message: string, ...args: unknown[]): void {
-    this.logger.trace(message, ...args);
+    this.logger.trace(redactText(message), ...args.map(redactArgument));
   }
   debug(message: string, ...args: unknown[]): void {
-    this.logger.debug(message, ...args);
+    this.logger.debug(redactText(message), ...args.map(redactArgument));
   }
   info(message: string, ...args: unknown[]): void {
-    this.logger.info(message, ...args);
+    this.logger.info(redactText(message), ...args.map(redactArgument));
   }
   warn(message: string, ...args: unknown[]): void {
-    this.logger.warn(message, ...args);
+    this.logger.warn(redactText(message), ...args.map(redactArgument));
   }
   error(message: string, ...args: unknown[]): void {
-    this.logger.error(message, ...args);
+    this.logger.error(redactText(message), ...args.map(redactArgument));
   }
 }
 

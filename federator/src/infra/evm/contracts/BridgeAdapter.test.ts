@@ -2,6 +2,7 @@ import Web3 from 'web3';
 import type { EventLog } from 'web3';
 
 import { RecordingLogger } from '../../../ports/testSupport/fakes';
+import { UnknownTokenError } from '../../../domain/errors';
 import { BridgeAdapter } from './BridgeAdapter';
 import type { ContractLike } from './contractAccess';
 import { FakeContract } from './testSupport/FakeContract';
@@ -112,6 +113,26 @@ describe('BridgeAdapter token mapping', () => {
     await expect(adapter.mappingByHathorToken('unknown')).rejects.toThrow(/no EVM token registered/);
   });
 
+  it('reads the zero address the contract returns for an unset entry as no mapping', async () => {
+    // A Solidity mapping has no "missing": an entry never written reads back as zeroes. Taking
+    // that for a token would map every unknown uid onto the zero address - and cache it.
+    const { adapter, contract } = build();
+    contract.on('HathorToEvmTokenMap', () => ({
+      tokenAddress: '0x0000000000000000000000000000000000000000',
+      originChainId: '0',
+    }));
+
+    await expect(adapter.mappingByHathorToken('unknown')).rejects.toThrow(UnknownTokenError);
+    await expect(adapter.mappingByHathorToken('unknown')).rejects.toThrow(/no EVM token registered/);
+    expect(contract.countOf('sideTokenByOriginalTokenByChain')).toBe(0);
+  });
+
+  it('names an unlisted token as such, apart from any other failure', async () => {
+    const { adapter, contract } = build();
+    contract.on('EvmToHathorTokenMap', () => '');
+    await expect(adapter.mappingByEvmToken('0xUNKNOWN')).rejects.toThrow(UnknownTokenError);
+  });
+
   it('reads originChainId as a number, whatever the contract returns it as', async () => {
     const { adapter, contract } = build();
     contract.on('HathorToEvmTokenMap', () => ({ tokenAddress: EVM_TOKEN, originChainId: BigInt(SEPOLIA) }));
@@ -119,7 +140,7 @@ describe('BridgeAdapter token mapping', () => {
   });
 });
 
-describe('BridgeAdapter findCrossEvent', () => {
+describe('BridgeAdapter findCrossEvents', () => {
   /** Gives the adapter a web3 whose getTransaction answers, so the two-step lookup can run. */
   function withTransaction(blockNumber: number | null) {
     const contract = new FakeContract();
@@ -138,23 +159,46 @@ describe('BridgeAdapter findCrossEvent', () => {
     const { adapter, contract } = withTransaction(500);
     contract.events = [crossLog()];
 
-    const event = await adapter.findCrossEvent('0xTX');
-    expect(event?.transactionHash).toBe('0xTX');
+    const events = await adapter.findCrossEvents('0xTX');
+    expect(events.map((event) => event.transactionHash)).toEqual(['0xTX']);
     expect(contract.eventQueries[0]?.options).toEqual({ fromBlock: 500, toBlock: 500 });
+  });
+
+  it('returns every event the transaction emitted, in log order', async () => {
+    const { adapter, contract } = withTransaction(500);
+    contract.events = [
+      crossLog({ logIndex: 3n }),
+      crossLog({ transactionHash: '0xOTHER', logIndex: 4n }),
+      crossLog({ logIndex: 5n }),
+    ];
+
+    expect((await adapter.findCrossEvents('0xTX')).map((event) => event.logIndex)).toEqual([3, 5]);
+  });
+
+  it('matches the transaction hash whatever its case', async () => {
+    const { adapter, contract } = withTransaction(500);
+    contract.events = [crossLog({ transactionHash: '0xAbCd' })];
+    expect(await adapter.findCrossEvents('0xabcD')).toHaveLength(1);
+  });
+
+  it('skips a log that carries no transaction hash, and raw log strings', async () => {
+    const { adapter, contract } = withTransaction(500);
+    contract.events = ['0xrawlog', crossLog({ transactionHash: undefined })];
+    expect(await adapter.findCrossEvents('undefined')).toEqual([]);
   });
 
   it('ignores other events in the same block', async () => {
     const { adapter, contract } = withTransaction(500);
     contract.events = [crossLog({ transactionHash: '0xOTHER' })];
-    expect(await adapter.findCrossEvent('0xTX')).toBeUndefined();
+    expect(await adapter.findCrossEvents('0xTX')).toEqual([]);
   });
 
-  it('returns undefined for a transaction that is not mined yet', async () => {
+  it('returns nothing for a transaction that is not mined yet', async () => {
     const { adapter } = withTransaction(null);
-    expect(await adapter.findCrossEvent('0xTX')).toBeUndefined();
+    expect(await adapter.findCrossEvents('0xTX')).toEqual([]);
   });
 
-  it('returns undefined when the node does not know the transaction at all', async () => {
+  it('returns nothing when the node does not know the transaction at all', async () => {
     const contract = new FakeContract();
     const web3 = {
       eth: {
@@ -164,7 +208,7 @@ describe('BridgeAdapter findCrossEvent', () => {
       },
     } as unknown as Web3;
     const adapter = new BridgeAdapter(web3, '0xBRIDGE', new RecordingLogger(), contract);
-    expect(await adapter.findCrossEvent('0xTX')).toBeUndefined();
+    expect(await adapter.findCrossEvents('0xTX')).toEqual([]);
   });
 });
 

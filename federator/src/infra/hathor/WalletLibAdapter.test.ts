@@ -349,9 +349,16 @@ describe('WalletLibAdapter authority pool', () => {
     // The mint authority input comes from the wallet at build time, so it is added here.
     const withAuthorityInput = {
       ...decoded,
-      inputs: [{ value: 1n, tokenData: 0b1000_0001, script: '', token: TOKEN_UID, decoded: {} }],
+      inputs: [{ value: 1n, tokenData: 0b1000_0001, script: '', token: TOKEN_UID, decoded: {}, mine: true }],
     };
-    expect(validateMintProposal(withAuthorityInput, { token: TOKEN_UID, amount: 150n })).toEqual({ valid: true });
+    const receiver = decoded.outputs.find((output) => (output.tokenData & 0x80) === 0 && output.token === TOKEN_UID);
+    expect(
+      validateMintProposal(withAuthorityInput, {
+        token: TOKEN_UID,
+        amount: 150n,
+        receiver: receiver?.decoded.address ?? '',
+      }),
+    ).toEqual({ valid: true });
   });
 
   it('refuses to add one when the prepared transaction recreates no authority to copy', async () => {

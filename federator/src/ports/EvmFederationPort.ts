@@ -19,6 +19,8 @@ export interface VoteReceipt {
   readonly status: boolean;
   readonly transactionHash?: string | undefined;
   readonly error?: string | undefined;
+  /** The vote never reached a block - as opposed to having been mined and reverted. */
+  readonly notMined?: boolean | undefined;
 }
 
 export interface EvmFederationPort {

@@ -49,6 +49,15 @@ export class AllowTokensAdapter implements AllowTokensPort {
   }
 
   async getConfirmations(): Promise<Confirmations> {
+    const base = await this.getBaseConfirmations();
+    return {
+      smallAmountConfirmations: base.smallAmountConfirmations * this.multisigOrder,
+      mediumAmountConfirmations: base.mediumAmountConfirmations * this.multisigOrder,
+      largeAmountConfirmations: base.largeAmountConfirmations * this.multisigOrder,
+    };
+  }
+
+  async getBaseConfirmations(): Promise<Confirmations> {
     const [small, medium, large] = await Promise.all([
       method(this.contract, 'smallAmountConfirmations').call(),
       method(this.contract, 'mediumAmountConfirmations').call(),
@@ -56,13 +65,9 @@ export class AllowTokensAdapter implements AllowTokensPort {
     ]);
 
     return {
-      smallAmountConfirmations: this.scale(small),
-      mediumAmountConfirmations: this.scale(medium),
-      largeAmountConfirmations: this.scale(large),
+      smallAmountConfirmations: Number(small),
+      mediumAmountConfirmations: Number(medium),
+      largeAmountConfirmations: Number(large),
     };
-  }
-
-  private scale(confirmations: unknown): number {
-    return Number(confirmations) * this.multisigOrder;
   }
 }

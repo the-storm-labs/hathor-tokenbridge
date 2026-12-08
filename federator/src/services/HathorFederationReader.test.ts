@@ -1,5 +1,6 @@
 import type { EvmToHathorFlow } from '../application/EvmToHathorFlow';
 import type { HathorToEvmFlow } from '../application/HathorToEvmFlow';
+import { TransferNotReadyError } from '../domain/errors';
 import type { FederationEvent, FederationTransfer } from '../domain/federationEvents';
 import { TransactionType } from '../domain/transactionTypes';
 import type { EvmChainPort } from '../ports/EvmChainPort';
@@ -31,7 +32,7 @@ const transfer = (overrides: Partial<FederationTransfer> = {}): FederationTransf
   ...overrides,
 });
 
-async function build() {
+async function build(options: { maxPagesPerRun?: number } = {}) {
   const chain = new FakeChain();
   const federation = new FakeHathorFederation();
   const wallet = new FakeHathorWallet();
@@ -51,16 +52,25 @@ async function build() {
     },
   } as unknown as EvmToHathorFlow;
 
+  /** What the Hathor flow does with the next calls; a test swaps it to make a transfer not ready. */
+  const hathorBehaviour = { onCall: (_hathorTxId: string): void => undefined };
+  const settledWith: string[] = [];
+
   const hathorToEvm = {
-    transfer: async (p: { hathorTxId: string }) => {
+    advanceMelt: async (p: { hathorTxId: string }) => {
       meltCalls.push(p.hathorTxId);
+      hathorBehaviour.onCall(p.hathorTxId);
       return true;
     },
-    settleMeltedTransfer: async (p: { hathorTxId: string }) => {
+    settleMeltedTransfer: async (p: { hathorTxId: string }, meltTxId: string) => {
       settleCalls.push(p.hathorTxId);
+      settledWith.push(meltTxId);
+      hathorBehaviour.onCall(p.hathorTxId);
       return true;
     },
   } as unknown as HathorToEvmFlow;
+
+  const time = { now: 1_700_000_000_000 };
 
   const reader = new HathorFederationReader({
     chain,
@@ -74,9 +84,26 @@ async function build() {
     fromBlock: 0,
     confirmationBlocks: 4,
     inputLockTtlMs: 1_800_000,
+    notReadyBudgetMs: 60_000,
+    now: () => time.now,
+    ...(options.maxPagesPerRun === undefined ? {} : { maxPagesPerRun: options.maxPagesPerRun }),
   });
 
-  return { reader, chain, federation, wallet, cursors, logger, metrics, evmCalls, meltCalls, settleCalls };
+  return {
+    reader,
+    chain,
+    federation,
+    wallet,
+    cursors,
+    logger,
+    metrics,
+    evmCalls,
+    meltCalls,
+    settleCalls,
+    settledWith,
+    hathorBehaviour,
+    time,
+  };
 }
 
 /** Records an event at a block the reader will consider settled. */
@@ -170,7 +197,7 @@ describe('HathorFederationReader event routing', () => {
 describe('HathorFederationReader settled proposals', () => {
   it('votes on the EVM side once a melt has settled', async () => {
     // A melt is only half the transfer: the tokens are burned, but nothing has been released yet.
-    const { reader, federation, settleCalls } = await build();
+    const { reader, federation, settleCalls, settledWith } = await build();
     federation.events.push(
       at(100, {
         kind: 'sent',
@@ -182,6 +209,8 @@ describe('HathorFederationReader settled proposals', () => {
 
     await reader.run();
     expect(settleCalls).toEqual(['0xHASH']);
+    // The melt the event names goes along, so the flow can check it happened.
+    expect(settledWith).toEqual(['htrtx']);
   });
 
   it('does not vote when a melt was reported unsent (processed=false)', async () => {
@@ -272,5 +301,221 @@ describe('HathorFederationReader cursor', () => {
     const { reader, metrics } = await build();
     await reader.run();
     expect(metrics.counts.hathorRunCompleted).toBe(1);
+  });
+});
+
+describe('HathorFederationReader: events whose transfer is not ready', () => {
+  const melt = (transactionHash: string) => transfer({ transactionType: TransactionType.MELT, transactionHash });
+  const sent = (transactionHash: string): FederationEvent => ({
+    kind: 'sent',
+    ...melt(transactionHash),
+    processed: true,
+    hathorTxId: `melt-of-${transactionHash}`,
+  });
+
+  it('handles the events behind one that is not ready, and holds the cursor at it', async () => {
+    // One event that cannot be acted on yet must not keep every transfer behind it waiting - and
+    // must not be forgotten either: the next run, or a restart, starts from it again.
+    const { reader, federation, cursors, settleCalls, evmCalls, hathorBehaviour, logger } = await build();
+    await cursors.setBlockCursor(HATHOR_FEDERATION_READER, 50);
+    hathorBehaviour.onCall = (hathorTxId) => {
+      if (hathorTxId === 'not-yet') {
+        throw new TransferNotReadyError('Origin transaction not-yet is unknown to this wallet or voided.');
+      }
+    };
+    federation.events.push(
+      at(100, sent('not-yet')),
+      at(101, sent('ready')),
+      at(600, { kind: 'proposed', ...transfer(), txHex: 'beef' }),
+    );
+
+    await reader.run();
+
+    expect(settleCalls).toEqual(['not-yet', 'ready']);
+    expect(evmCalls).toEqual(['0xHASH']);
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(50);
+    expect(logger.at('info')).toMatch(/Leaving a federation event for a later run: Origin transaction not-yet/);
+  });
+
+  it('acts on the event once its transfer is ready, and lets the cursor go', async () => {
+    const { reader, federation, cursors, settleCalls, hathorBehaviour } = await build();
+    let ready = false;
+    hathorBehaviour.onCall = () => {
+      if (!ready) {
+        throw new TransferNotReadyError('not yet');
+      }
+    };
+    federation.events.push(at(100, sent('deposit')));
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBeUndefined();
+
+    ready = true;
+    await reader.run();
+    expect(settleCalls).toEqual(['deposit', 'deposit']);
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(996);
+  });
+
+  it('gives up on an event that stays not ready past the budget, and says so', async () => {
+    // An event can name a transaction that will never exist. It gets its time, and no more.
+    const { reader, federation, cursors, hathorBehaviour, time, logger } = await build();
+    hathorBehaviour.onCall = () => {
+      throw new TransferNotReadyError('Origin transaction nowhere is unknown to this wallet or voided.');
+    };
+    federation.events.push(at(100, sent('nowhere')));
+
+    await reader.run();
+    time.now += 60_000;
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBeUndefined();
+    expect(logger.at('error')).toBe('');
+
+    time.now += 1;
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(996);
+    expect(logger.at('error')).toMatch(/Giving up on a federation event after 60s: .*nowhere.* It needs manual review/);
+  });
+
+  it('times each event on its own', async () => {
+    const { reader, chain, federation, cursors, hathorBehaviour, time, logger } = await build();
+    hathorBehaviour.onCall = () => {
+      throw new TransferNotReadyError('not yet');
+    };
+    federation.events.push(at(100, sent('first')));
+    await reader.run();
+
+    time.now += 50_000;
+    chain.head = 2_000;
+    federation.events.push(at(1_500, sent('second')));
+    await reader.run();
+
+    // The first has run out; the second, found later, still holds the cursor.
+    time.now += 20_000;
+    await reader.run();
+    expect(logger.at('error')).toMatch(/Giving up/);
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(1_350); // the page before the one it is in
+
+    time.now += 40_001;
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(1_996);
+  });
+
+  it('forgets events it gave up on long ago', async () => {
+    const { reader, federation, hathorBehaviour, time, logger } = await build();
+    hathorBehaviour.onCall = () => {
+      throw new TransferNotReadyError('not yet');
+    };
+    federation.events.push(at(100, sent('old')));
+    await reader.run();
+
+    // Past four budgets the entry is dropped, so the same event found again starts a fresh wait.
+    time.now += 5 * 60_000;
+    federation.events.push(at(101, sent('new')));
+    await reader.run();
+    const infos = logger.lines.filter(
+      (line) => line.level === 'info' && /Leaving a federation event/.test(line.message),
+    );
+    expect(infos).toHaveLength(3);
+  });
+
+  it('still stops on a failure that says nothing about the transfer', async () => {
+    const { reader, federation, cursors, hathorBehaviour } = await build();
+    hathorBehaviour.onCall = () => {
+      throw new Error('rpc unavailable');
+    };
+    federation.events.push(at(100, sent('deposit')));
+
+    await expect(reader.run()).rejects.toThrow(/rpc unavailable/);
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBeUndefined();
+  });
+
+  it('uses the real clock and a default budget when given neither', async () => {
+    const { chain, federation, wallet, cursors, logger, metrics } = await build();
+    const reader = new HathorFederationReader({
+      chain,
+      federation,
+      wallet,
+      evmToHathor: {} as EvmToHathorFlow,
+      hathorToEvm: {
+        settleMeltedTransfer: async () => {
+          throw new TransferNotReadyError('not yet');
+        },
+      } as unknown as HathorToEvmFlow,
+      cursors,
+      logger,
+      metrics,
+      fromBlock: 0,
+      confirmationBlocks: 4,
+      inputLockTtlMs: 1_800_000,
+    });
+    federation.events.push(at(100, sent('deposit')));
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBeUndefined();
+    expect(logger.at('info')).toMatch(/Leaving a federation event for a later run/);
+  });
+});
+
+describe('HathorFederationReader: a long gap', () => {
+  it('closes it one window per run, keeping what each run read', async () => {
+    // A federator back after days away has hundreds of thousands of blocks to read. Taking them all
+    // in one run meant one failed request near the end threw the whole run away - every run.
+    const { reader, chain, federation, cursors, evmCalls, logger } = await build({ maxPagesPerRun: 2 });
+    chain.head = 2_004; // settled head 2000; a window is 2 pages of 450 blocks
+    federation.events.push(
+      at(100, { kind: 'proposed', ...transfer({ transactionHash: '0xFIRST' }), txHex: 'beef' }),
+      at(1_500, { kind: 'proposed', ...transfer({ transactionHash: '0xLATER' }), txHex: 'beef' }),
+    );
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(900);
+    expect(evmCalls).toEqual(['0xFIRST']);
+    expect(logger.at('info')).toMatch(/Catching up on the state chain: reading blocks 1\.\.900; 1100 more/);
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(1_800);
+    expect(evmCalls).toEqual(['0xFIRST', '0xLATER']);
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(2_000);
+  });
+
+  it('keeps the progress of earlier runs when a later one fails', async () => {
+    const { reader, chain, federation, cursors } = await build({ maxPagesPerRun: 1 });
+    chain.head = 2_004;
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(450);
+
+    const getEvents = federation.getEvents.bind(federation);
+    federation.getEvents = async () => {
+      throw new Error('Rate limit exceeded');
+    };
+    await expect(reader.run()).rejects.toThrow(/Rate limit/);
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(450);
+
+    federation.getEvents = getEvents;
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(900);
+  });
+
+  it('marks claimed inputs only within the window it reads', async () => {
+    // The lock pass and the general pass cover the same window, so a lock is still marked before
+    // anything after it is proposed.
+    const { reader, chain, federation, wallet } = await build({ maxPagesPerRun: 1 });
+    chain.head = 2_004;
+    federation.events.push(at(100, { kind: 'lock', txHex: 'early' }), at(1_000, { kind: 'lock', txHex: 'late' }));
+
+    await reader.run();
+    expect(wallet.lockedInputs.map((lock) => lock.txHex)).toEqual(['early']);
+  });
+
+  it('reads everything at once when the gap fits one window', async () => {
+    const { reader, chain, cursors, logger } = await build();
+    chain.head = 4_004; // within the default window of 10 pages of 450 blocks
+
+    await reader.run();
+    expect(cursors.blocks.get(HATHOR_FEDERATION_READER)).toBe(4_000);
+    expect(logger.at('info')).not.toMatch(/Catching up/);
   });
 });

@@ -28,6 +28,12 @@ export interface TransactionReceiptSummary {
   readonly status: boolean;
   readonly transactionHash?: string | undefined;
   readonly error?: string | undefined;
+  /**
+   * Set when the failure is not a mined, reverted transaction: nothing reached a block, as far as
+   * this process can tell. Trying again is the right response to that, and the wrong one to a
+   * revert.
+   */
+  readonly notMined?: boolean | undefined;
 }
 
 export class EvmTransactionSender {
@@ -105,7 +111,14 @@ export class EvmTransactionSender {
       return { status, transactionHash: String(receipt.transactionHash) };
     } catch (error) {
       this.logger.error(`Failed to send a transaction to ${to}.`, error);
-      return { status: false, error: error instanceof Error ? error.message : String(error) };
+      // web3 rejects for a revert too, and then the error carries the receipt of the mined
+      // transaction. Without one, the transaction was never mined - or never sent at all.
+      const mined = typeof error === 'object' && error !== null && 'receipt' in error && Boolean(error.receipt);
+      return {
+        status: false,
+        error: error instanceof Error ? error.message : String(error),
+        notMined: !mined,
+      };
     }
   }
 }
