@@ -26,7 +26,7 @@
 
 services:
   hathor-federator:
-    image: toggera/hathor-tokenbridge:74501c869b81e93ae026ab371380d6134f55e462
+    image: toggera/hathor-tokenbridge:13a75b584d7521010c5b6f71a8b4a26f0786caf3
     container_name: hathor_tokenbridge_${HATHOR_MULTISIG_ORDER}
     restart: unless-stopped
     # Long enough for a cold start to finish rebuilding history before Docker gives up on a stop.
