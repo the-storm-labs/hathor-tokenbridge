@@ -5,19 +5,18 @@
 # --- build: compilers, dev dependencies and sources stay in this stage -------------------------
 FROM node:22.23.4-alpine3.23 AS build
 
-RUN apk add --no-cache build-base python3
-
 WORKDIR /app/federator
 COPY ./federator/package.json ./federator/package-lock.json ./
 # `npm ci` alone: it installs exactly what the lockfile pins, and fails if the two disagree.
-RUN npm ci
+# No production dependency has an install script, so none is allowed to run.
+RUN npm ci --ignore-scripts
 
 WORKDIR /app
 COPY ./bridge/abi ./bridge/abi/
 COPY ./federator/ ./federator/
 
 WORKDIR /app/federator
-RUN npm run build && npm prune --omit=dev
+RUN npm run build && npm prune --omit=dev --ignore-scripts
 
 # --- runtime: the compiled federator and its production dependencies, nothing else -------------
 FROM node:22.23.4-alpine3.23
