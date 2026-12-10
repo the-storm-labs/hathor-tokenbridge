@@ -23,6 +23,10 @@ updates:
       day: "monday"
     cooldown:
       default-days: 14
+    # Moving to another Node.js line (e.g. 22 -> 24) is a deliberate change, not a weekly bump.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
